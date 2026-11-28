@@ -20,16 +20,6 @@ def atomic_temporary_prefix(target_name: str) -> str:
     return f".{target_name}."
 
 
-def is_atomic_temporary_name(name: str, target_name: str) -> bool:
-    prefix = atomic_temporary_prefix(target_name)
-    suffix = name.removeprefix(prefix)
-    return (
-        name.startswith(prefix)
-        and bool(suffix)
-        and all(character.isalnum() or character in {"_", "-"} for character in suffix)
-    )
-
-
 def _reject_constant(value: str) -> None:
     raise StrictJsonError(f"non-finite JSON number is forbidden: {value}")
 

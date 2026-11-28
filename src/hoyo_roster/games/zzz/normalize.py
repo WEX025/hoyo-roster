@@ -164,18 +164,6 @@ class NormalizedSnapshot:
     diagnostics: NormalizationDiagnostics
     completeness: CompletenessEvidence
 
-    @property
-    def w_engine_count(self) -> int:
-        return sum(build["w_engine"] is not None for build in self.builds.values())
-
-    @property
-    def drive_disc_count(self) -> int:
-        return sum(
-            disc is not None
-            for build in self.builds.values()
-            for disc in build["drive_discs"].values()
-        )
-
 
 def _object(value: object, label: str) -> Mapping[str, Any]:
     if not isinstance(value, Mapping):

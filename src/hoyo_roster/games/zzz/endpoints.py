@@ -82,16 +82,6 @@ def _cultivate_id(value: Mapping[str, Any]) -> str:
         raise ApiResponseError("cultivate basic avatar: entity ID was invalid") from None
 
 
-def avatar_ids(data: Mapping[str, Any], *, field: str = "avatar_list") -> set[str]:
-    items = _sequence(data.get(field), label=field)
-    result = {
-        _entity_id(_mapping(item, label=f"{field} item"), label=f"{field} item") for item in items
-    }
-    if len(result) != len(items):
-        raise SnapshotConsistencyError(f"{field}: duplicate entity ID")
-    return result
-
-
 def cultivate_owned_ids(data: Mapping[str, Any]) -> set[str]:
     result: set[str] = set()
     for raw_item in _sequence(data.get("list"), label="cultivate basic list"):

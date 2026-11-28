@@ -200,10 +200,6 @@ class Candidate:
             candidate_base=self.base_root or self.root.parent,
         )
 
-    @property
-    def removed(self) -> bool:
-        return not os.path.lexists(self.root)
-
 
 def _safe_build_path(builds_dir: Path, character_id: str) -> Path:
     normalized_id = parse_character_id(

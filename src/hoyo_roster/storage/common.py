@@ -98,16 +98,6 @@ def atomic_write_metadata(
         raise
 
 
-def is_atomic_temporary_name(name: str, target_name: str) -> bool:
-    prefix = f".{target_name}."
-    if not name.startswith(prefix):
-        return False
-    suffix = name.removeprefix(prefix)
-    return suffix.endswith(".tmp") and all(
-        character.isalnum() or character in {"_", "-"} for character in suffix.removesuffix(".tmp")
-    )
-
-
 def require_real_directory(path: Path) -> os.stat_result:
     try:
         io.check_components(path)
