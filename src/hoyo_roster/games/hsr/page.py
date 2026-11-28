@@ -126,11 +126,13 @@ def normalize(raw, *, stored=False):
 
 
 async def run(args, session, progress):
+    combined = args.operation == "sync" and session.parallel and session.client.page_round_reader
     return await run_page_game(
         args,
         session,
         progress=progress,
         game="hsr",
+        round_source="round" if combined else None,
         batch_size=48 if session.parallel else 12,
         normalize=normalize,
         source=PageSource(

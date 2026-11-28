@@ -191,32 +191,32 @@ class PageSnapshotStore:
 
 
 async def run_page_game(
-    args, session, *, progress, game, source, normalize, batch_size, allow_pending_details=False
+    args,
+    session,
+    *,
+    progress,
+    game,
+    source,
+    normalize,
+    batch_size,
+    allow_pending_details=False,
+    round_source=None,
 ):
     game_started = time.monotonic()
     required = PAGE_SOURCES[:1] if args.operation == "discover" else PAGE_SOURCES
-    if (
-        game == "hsr"
-        and args.operation == "sync"
-        and session.parallel
-        and session.client.page_round_reader
-    ):
-        required = (*required, "page:round")
+    if round_source is not None:
+        required = (*required, f"page:{round_source}")
     await session.client.require_sources(game, required)
     print(f"PAGE_GAME_BEGIN={game}", flush=True)
     checkpoint = getattr(args, "_collection_checkpoint", None)
-    combined = (
-        game == "hsr"
-        and args.operation == "sync"
-        and session.parallel
-        and session.client.page_round_reader
-        and (checkpoint is None or game not in checkpoint.store.read()["completed"])
+    combined = round_source is not None and (
+        checkpoint is None or game not in checkpoint.store.read()["completed"]
     )
 
     async def check(*, recheck=False, round_start=True, expected=None):
         if combined and round_start and not recheck:
             params = {"uid": expected.uid, "region": expected.region} if expected else None
-            value = await source.read("round", params)
+            value = await source.read(round_source, params)
             if (
                 not isinstance(value, dict)
                 or set(value) != {"profile", "roster"}

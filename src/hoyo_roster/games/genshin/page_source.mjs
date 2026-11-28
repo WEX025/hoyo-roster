@@ -1,8 +1,16 @@
-import { missedPageAction, pagePanelLimits, pageSourceNames, readDom, sourceFailure } from "../../client_page.mjs";
+import { missedPageAction, pageBatchLimits, pageLaneCounts, pagePanelLimits, pageSourceNames, readDom, sourceFailure } from "../../client_page.mjs";
+import { createPageLanes } from "../../page_lanes.mjs";
 
 export const PAGE = "https://act.mihoyo.com/ys/event/calculator/index.html#/character";
 export const sourceNames = pageSourceNames;
 const UNSUPPORTED = "完成特定任务可达成奇偶突破、升级条件，养成计算器中暂不支持奇偶相关的计算";
+
+export function createGenshinCollector(ui) {
+  return createPageLanes(ui, createGenshinPageSource, {
+    count: pageLaneCounts.genshin, size: pagePanelLimits.genshin, batchLimit: pageBatchLimits.genshin,
+    deferBatchPeers: true,
+  });
+}
 
 export function createGenshinPageSource(ui) {
   let prepared = null;

@@ -1,4 +1,5 @@
-import { missedPageAction, pagePanelLimits, pageSourceNames, readDom, sourceFailure } from "../../client_page.mjs";
+import { missedPageAction, pageBatchLimits, pageLaneCounts, pagePanelLimits, pageSourceNames, readDom, sourceFailure } from "../../client_page.mjs";
+import { createPageLanes } from "../../page_lanes.mjs";
 
 export const PAGE = "https://act.mihoyo.com/zzz/gt/character-builder-h/index.html#/";
 export const sourceNames = pageSourceNames;
@@ -20,6 +21,13 @@ export async function dismissSchemeNotice(ui, tab, signal) {
   }
   await ui.wait(signal, () => notice.isVisible(), visible => !visible, { timeoutMs: 5000 });
   return true;
+}
+
+export function createZzzCollector(ui) {
+  const portraits = new Map();
+  return createPageLanes(ui, (panel, primary) => createZzzPageSource(panel, { portraits, ownsCache: primary }), {
+    count: pageLaneCounts.zzz, size: pagePanelLimits.zzz, batchLimit: pageBatchLimits.zzz,
+  });
 }
 
 export function createZzzPageSource(ui, { portraits = new Map(), ownsCache = true } = {}) {

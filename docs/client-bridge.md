@@ -9,7 +9,8 @@
 | `client_runtime.mjs` | 装配三款游戏的页面读取器 |
 | `client_host.mjs` | 浏览器占用、登录交接、私有管道、取消和进程生命周期 |
 | `client_page.mjs` | 官方页面导航、只读 DOM、页面稳定性检查及读源时限 |
-| `page_lanes.mjs` | 核验辅助页面并组织名单和详情批次 |
+| `page_lanes.mjs` | 核验辅助页面的身份和名单，提供通用详情批次读取 |
+| `games/hsr/page_lanes.mjs` | 星铁合并读取身份和名单，按角色调度多页详情 |
 | `games/*/page_source.mjs`、`games/*/page.py` | 各游戏的页面操作、字段校验和保存策略 |
 | `page_source.py`、`page_snapshot.py` | 核验来源、双轮比较、快照验证及原子保存 |
 

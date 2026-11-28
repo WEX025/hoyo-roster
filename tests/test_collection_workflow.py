@@ -10,9 +10,10 @@ import pytest
 from hoyo_roster import cli, collection_environment, platform_io as io
 from hoyo_roster.collection_control import dispatch, config_options
 from hoyo_roster.collection_environment import inventory
-from hoyo_roster.collection_report import NORMALIZERS, make_report
+from hoyo_roster.collection_report import make_report
 from hoyo_roster.collection_state import RunStore, fingerprint
 from hoyo_roster.errors import WorkspaceError
+from hoyo_roster.games import page_normalizers
 from hoyo_roster.models import PAGE_GAMES
 from hoyo_roster.page_snapshot import identity
 from hoyo_roster.request_gate import RequestGate
@@ -41,9 +42,10 @@ def saved_checkpoints(store, *, nickname="Synthetic", synced_at="2026-01-01T00:0
     """Write only the artifacts consumed by the report, without running collection."""
     started, closed = "2026-01-01T00:00:00Z", "2026-01-01T00:00:10Z"
     profile = {"uid": "123456789", "nickname": nickname, "region": "Synthetic region"}
+    normalizers = page_normalizers()
     details = {
-        "genshin": NORMALIZERS["genshin"](gs_detail()),
-        "zzz": NORMALIZERS["zzz"](
+        "genshin": normalizers["genshin"](gs_detail()),
+        "zzz": normalizers["zzz"](
             {
                 "name": "Alpha",
                 "display_name": "Synthetic agent",
@@ -52,7 +54,7 @@ def saved_checkpoints(store, *, nickname="Synthetic", synced_at="2026-01-01T00:0
                 "current_discs": "当前装备驱动盘\n尚未装备驱动盘",
             }
         ),
-        "hsr": NORMALIZERS["hsr"](hsr_detail()),
+        "hsr": normalizers["hsr"](hsr_detail()),
     }
     with store.edit() as value:
         value["created_at"] = started
@@ -99,7 +101,7 @@ def baseline_run(tmp_path):
         {"pid": io.launch_parent_pid(), "token": "baseline"},
     )
     saved_checkpoints(store)
-    make_report(store)
+    make_report(store, normalizers=page_normalizers())
     with store.edit() as value:
         store.phase(value, "SUCCEEDED")
     return store
@@ -111,7 +113,7 @@ def test_report_times_startup_through_the_last_snapshot_write(baseline_run):
         for game, second in [("genshin", 7), ("zzz", 8), ("hsr", 6)]:
             value["completed"][game]["committed_at"] = f"2026-01-01T00:00:0{second}Z"
 
-    report = make_report(baseline_run)
+    report = make_report(baseline_run, normalizers=page_normalizers())
     assert report["time_to_write_seconds"] == 13
     assert report["collection_seconds"] == 10
     assert report["workflow_seconds"] > report["time_to_write_seconds"]
@@ -148,7 +150,7 @@ def test_bad_baseline_rejected_before_workflow_creation(tmp_path, baseline_run, 
 def test_report_uses_pinned_baseline_even_if_original_artifacts_go_away(
     tmp_path, baseline_run, nickname, same_data
 ):
-    assert make_report(baseline_run)["collection_seconds"] == 10
+    assert make_report(baseline_run, normalizers=page_normalizers())["collection_seconds"] == 10
     directory = tmp_path / "current"
     dispatch(
         {
@@ -168,7 +170,7 @@ def test_report_uses_pinned_baseline_even_if_original_artifacts_go_away(
     }
     baseline_run.root.rename(tmp_path / "moved-baseline")
     saved_checkpoints(store, nickname=nickname, synced_at="2026-01-02T00:00:10Z")
-    comparison = make_report(store)["comparison"]
+    comparison = make_report(store, normalizers=page_normalizers())["comparison"]
     assert comparison["baseline_seconds"] == 10
     assert comparison["baseline_time_to_write_seconds"] == 10
     assert comparison["saved_time_to_write_seconds"] == 0

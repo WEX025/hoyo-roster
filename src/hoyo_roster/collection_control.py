@@ -10,6 +10,7 @@ import sys
 from .collection_environment import prepare, inventory
 from .collection_state import RunStore, TERMINAL, utc
 from .errors import WorkspaceError
+from .games import page_normalizers
 from .progress import GameProgress
 from .models import PAGE_GAMES
 from .paths import default_private_root, verified_repository, project_repository
@@ -126,7 +127,7 @@ def config_options(options):
         path = options["baseline"]
         if not isinstance(path, str) or not path.strip() or "\0" in path:
             raise WorkspaceError("WORKFLOW_BASELINE_INVALID")
-        baseline = read_baseline(path)
+        baseline = read_baseline(path, normalizers=page_normalizers())
     return {
         "package_directory": str(package),
         "repository": str(repository) if repository else None,
@@ -256,7 +257,7 @@ def dispatch(request):
             ).hexdigest()
             if current_digest != value["version"]["package_digest"]:
                 raise WorkspaceError("WORKFLOW_VERSION_CHANGED")
-            validate_completed(store)
+            validate_completed(store, normalizers=page_normalizers())
             with store.edit() as current:
                 store.owned(current, request["token"])
                 store.phase(current, "REPORTING")
@@ -265,7 +266,7 @@ def dispatch(request):
 
             if value["state"] != "REPORTING":
                 raise WorkspaceError("WORKFLOW_TRANSITION_INVALID")
-            make_report(store)
+            make_report(store, normalizers=page_normalizers())
             with store.edit() as current:
                 store.owned(current, request["token"])
                 store.phase(current, "SUCCEEDED")

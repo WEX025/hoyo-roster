@@ -1,4 +1,4 @@
-"""Composition root for final checkpoint validation and automatic local reporting."""
+"""Final checkpoint validation and automatic local reporting."""
 
 from hashlib import sha256
 import json
@@ -14,26 +14,22 @@ from .collection_analysis import (
 from .collection_state import RunStore, fingerprint, utc
 from .errors import SourceDataInvalid, WorkspaceError
 from .jsonio import json_bytes
-from .games.genshin.page import normalize as normalize_genshin
-from .games.hsr.page import normalize as normalize_hsr
-from .games.zzz.page import normalize as normalize_zzz
 from .page_snapshot import identity, validate_snapshot
 from .storage.common import atomic_write_metadata, load_metadata
 from .user_workspace import private_directory
 from . import platform_io as io
 
 
-NORMALIZERS = {"genshin": normalize_genshin, "zzz": normalize_zzz, "hsr": normalize_hsr}
 REPORT_FORMAT = "hoyo-roster-workflow-report-v1"
 
 
-def validate_completed(store, *, value=None):
+def validate_completed(store, *, normalizers, value=None):
     if value is None:
         value = store.read()
-    if set(value["completed"]) != set(NORMALIZERS):
+    if set(value["completed"]) != set(normalizers):
         raise WorkspaceError("WORKFLOW_CHECKPOINT_MISSING")
     snapshots = {}
-    for game, normalize in NORMALIZERS.items():
+    for game, normalize in normalizers.items():
         entry = value["completed"][game]
         path = io.filesystem_path(store.root / entry["snapshot"])
         if (
@@ -65,7 +61,7 @@ def time_to_write(value):
     return written - started
 
 
-def read_baseline(directory: str):
+def read_baseline(directory: str, *, normalizers):
     """Verify a finished durable run and keep only the evidence needed for comparison."""
     try:
         store = RunStore(Path(directory).expanduser().absolute())
@@ -74,7 +70,7 @@ def read_baseline(directory: str):
         value = store.read()
         if value["state"] != "SUCCEEDED":
             raise WorkspaceError("WORKFLOW_BASELINE_INVALID")
-        snapshots = validate_completed(store, value=value)
+        snapshots = validate_completed(store, normalizers=normalizers, value=value)
         summary = load_metadata(store.root / "report" / "summary.json", private=True)
         seconds, source_sha = summary["collection_seconds"], summary["source_sha"]
         if (
@@ -109,9 +105,9 @@ def read_baseline(directory: str):
         raise WorkspaceError("WORKFLOW_BASELINE_INVALID") from None
 
 
-def make_report(store):
+def make_report(store, *, normalizers):
     value = store.read()
-    snapshots = validate_completed(store, value=value)
+    snapshots = validate_completed(store, normalizers=normalizers, value=value)
     source_ms = overlap_ms = business_overlap_ms = save_ms = source_count = 0
     handoff_seconds = 0
     interval = value["config"]["cross_game_interval_ms"]

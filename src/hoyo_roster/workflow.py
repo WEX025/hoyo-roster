@@ -1,13 +1,13 @@
 """Independent games over one host-attached, globally throttled client session."""
 
 import asyncio
-import importlib
 
 from .auth import SessionService, ParallelRecoveryRequired
 from .client import ClientSession
 from .errors import OperationError, ClientBrowserRequired, WorkspaceError
 from .user_workspace import direct_configuration
 from .game_runtime import GameResult, stops_account
+from .games import page_collector
 from .progress import GameProgress
 from .models import PAGE_GAMES
 
@@ -15,9 +15,9 @@ from .models import PAGE_GAMES
 async def execute_game(args, session, progress):
     game = progress.game
     progress.update("CHECKING_IDENTITY")
-    module = importlib.import_module("hoyo_roster.games." + game + ".page")
+    collector = page_collector(game)
     try:
-        result = await module.run(args, session, progress)
+        result = await collector.run(args, session, progress)
     except OperationError as error:
         result = GameResult(
             game,

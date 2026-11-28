@@ -1,8 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createPageBrowser, readDom } from "../src/hoyo_roster/client_page.mjs";
+import { createPageBrowser, pageRoundSource, pageSourceNames, readDom } from "../src/hoyo_roster/client_page.mjs";
 import { createMetrics } from "../src/hoyo_roster/client_metrics.mjs";
 import { createPageLanes } from "../src/hoyo_roster/page_lanes.mjs";
+import { createHsrPageLanes } from "../src/hoyo_roster/games/hsr/page_lanes.mjs";
 import { runInNewContext } from "node:vm";
 import { dismissSchemeNotice, createZzzPageSource } from "../src/hoyo_roster/games/zzz/page_source.mjs";
 import { PAGE as HSR_PAGE, createHsrPageSource, createHsrSelectionPool, resolveHsrRelics, sampleHsrDetail } from "../src/hoyo_roster/games/hsr/page_source.mjs";
@@ -243,14 +244,22 @@ test("a combined round observes the primary role before its roster and can overl
       if (role.uid !== expected.uid || role.region !== expected.region) throw Object.assign(new Error(), { code: "WRONG_ACCOUNT" });
     },
   };
-  const lanes = createPageLanes(ui, (_panel, primary) => ({ url: URL, read: async query => {
-    if (primary) seen.push(query.source);
-    if (query.source === "page:roster") {
-      assert.deepEqual(query.params, { uid: profile.uid, region: profile.region });
-      if (primary) rosterStarted();
-    } else if (!primary) await rosterStart;
-    return { json: JSON.stringify(query.source === "page:identity" ? profile : roster), evidence: { generation: 1 } };
-  } }), { count: 2, size: 8, perCharacter: true });
+  const create = (_panel, primary) => ({ url: URL,
+    available: async query => query.generation === 1 ? pageSourceNames : [],
+    read: async query => {
+      if (primary) seen.push(query.source);
+      if (query.source === "page:roster") {
+        assert.deepEqual(query.params, { uid: profile.uid, region: profile.region });
+        if (primary) rosterStarted();
+      } else if (!primary) await rosterStart;
+      return { json: JSON.stringify(query.source === "page:identity" ? profile : roster), evidence: { generation: 1 } };
+    },
+  });
+  const lanes = createHsrPageLanes(ui, create, { count: 2, size: 8 });
+  const ordinary = createPageLanes(ui, create, { count: 2, size: 8 });
+  assert.deepEqual(await lanes.available({ generation: 1 }), [...pageSourceNames, pageRoundSource]);
+  assert.deepEqual(await lanes.available({ generation: 2 }), []);
+  assert.deepEqual(await ordinary.available({ generation: 1 }), pageSourceNames);
   const round = params => lanes.read({ source: "page:round", parallelPages: true, params,
     generation: 1, signal: new AbortController().signal });
   const result = await round({});
@@ -415,7 +424,7 @@ test("an unobserved character moves once to another verified page without losing
   const readSource = (source, query) => source.read(query);
   const ui = { slot: 0, readSource, openPeer: async () => ({ ui: { slot: 1, readSource }, close: async () => {} }) };
   const names = ["Alpha", "Beta", "Gamma", "Delta"];
-  const lane = createPageLanes(ui, panel => ({ url: URL, read: async query => {
+  const lane = createHsrPageLanes(ui, panel => ({ url: URL, read: async query => {
     if (query.source === "page:identity") return { json: JSON.stringify({ uid: "1", region: "Synthetic" }) };
     if (query.source === "page:roster") return { json: JSON.stringify({ rows: names.map(name => ({ name, level: "Lv.10" })) }) };
     const [name] = query.params.names;
@@ -425,7 +434,7 @@ test("an unobserved character moves once to another verified page without losing
       throw Object.assign(new Error(), { code: "SOURCE_REQUEST_NOT_OBSERVED" });
     }
     return { json: JSON.stringify({ details: [{ name }] }) };
-  } }), { count: 2, size: 2, perCharacter: true });
+  } }), { count: 2, size: 2 });
   const query = (source, params = {}) => lane.read({ source: "page:" + source, params,
     parallelPages: true, signal: new AbortController().signal, generation: 1 });
   await query("identity");
@@ -446,7 +455,7 @@ test("a zero-size Star Rail picker pauses its page until the next verified roste
   const ui = { slot: 0, readSource, openPeer: async () => ({
     ui: { slot: next++, readSource }, close: async () => {},
   }) };
-  const lanes = createPageLanes(ui, panel => ({ url: URL, async read(query) {
+  const lanes = createHsrPageLanes(ui, panel => ({ url: URL, async read(query) {
     if (query.source === "page:identity") return record(profile);
     if (query.source === "page:roster") return record({ rows });
     if (panel.slot === 1) {
@@ -454,7 +463,7 @@ test("a zero-size Star Rail picker pauses its page until the next verified roste
       throw Object.assign(new Error(), { code: "SOURCE_REQUEST_NOT_OBSERVED", zeroSizePicker: true });
     }
     return record({ details: query.params.names.map(name => ({ name })) });
-  } }), { count: 4, size: 4, perCharacter: true });
+  } }), { count: 4, size: 4 });
   const read = (source, params = {}) => lanes.read({ source: "page:" + source, params,
     parallelPages: true, signal: new AbortController().signal, generation: 1 });
   const check = async requested => {
@@ -479,13 +488,13 @@ test("an unavailable Star Rail peer during account verification leaves the verif
   let closed = 0;
   const readSource = (source, query) => source.read(query);
   const ui = { readSource, openPeer: async () => ({ ui: { readSource }, close: async () => closed++ }) };
-  const lanes = createPageLanes(ui, (_panel, primary) => ({ url: URL, read: async query => {
+  const lanes = createHsrPageLanes(ui, (_panel, primary) => ({ url: URL, read: async query => {
     if (query.source === "page:identity") {
       if (!primary && pass === 2) throw Object.assign(new Error(), { code: "SOURCE_REQUEST_NOT_OBSERVED" });
       return { json: JSON.stringify({ uid: "1", region: "Synthetic" }) };
     }
     return { json: JSON.stringify({ rows: [{ name: "Alpha", level: "Lv.10" }] }) };
-  } }), { count: 2, size: 8, perCharacter: true });
+  } }), { count: 2, size: 8 });
   const read = source => lanes.read({ source: "page:" + source, params: {},
     parallelPages: true, signal: new AbortController().signal, generation: 1 });
   await read("identity");
@@ -507,7 +516,7 @@ test("a roster filter timeout preserves earlier observations and lets a peer pro
     const id = ++slot;
     return { ui: { slot: id, readSource }, close: async () => closed.push(id) };
   } };
-  const lanes = createPageLanes(ui, panel => ({
+  const lanes = createHsrPageLanes(ui, panel => ({
     url: URL,
     read: async query => record(query.source === "page:identity" ? profile : roster),
     readRosterPaths: async (query, paths, accept) => {
@@ -524,7 +533,7 @@ test("a roster filter timeout preserves earlier observations and lets a peer pro
       assert.deepEqual(observed, new Map([[1, [1]], [2, [2]]]));
       return record(roster);
     },
-  }), { count: 3, size: 8, perCharacter: true });
+  }), { count: 3, size: 8 });
   const query = { source: "page:round", params: {},
     parallelPages: true, signal: new AbortController().signal, generation: 1 };
   const result = JSON.parse((await lanes.read(query)).json);
@@ -640,13 +649,13 @@ test("Star Rail drains active reads and returns untouched names when a detail re
   const names = ["Alpha", "Beta", "Gamma", "Delta"];
   const readSource = (source, query) => source.read(query);
   const ui = { readSource, openPeer: async () => ({ ui: { readSource }, close: async () => {} }) };
-  const lanes = createPageLanes(ui, () => ({ url: URL, read: async query => {
+  const lanes = createHsrPageLanes(ui, () => ({ url: URL, read: async query => {
     if (query.source === "page:identity") return { json: JSON.stringify({ uid: "1", region: "Synthetic" }) };
     if (query.source === "page:roster") return { json: JSON.stringify({ rows: names.map(name => ({ name, level: "Lv.10" })) }) };
     const [name] = query.params.names;
     await new Promise(resolve => setTimeout(resolve, 20));
     return { json: JSON.stringify({ details: [{ name }] }) };
-  } }), { count: 2, size: 2, perCharacter: true, detailWindowMs: 5 });
+  } }), { count: 2, size: 2, detailWindowMs: 5 });
   const read = (source, params = {}) => lanes.read({ source: "page:" + source, params,
     parallelPages: true, signal: new AbortController().signal, generation: 1 });
   await read("identity");
@@ -675,7 +684,7 @@ test("Star Rail starts verified pages before late peers open and assigns each na
     if (id > 1) await firstDetail;
     return { ui: { id, readSource }, close: async () => {} };
   } };
-  const lanes = createPageLanes(ui, panel => ({
+  const lanes = createHsrPageLanes(ui, panel => ({
     url: URL,
     async read(query) {
       if (query.source === "page:identity") {
@@ -693,7 +702,7 @@ test("Star Rail starts verified pages before late peers open and assigns each na
       return record({ details: [{ name }] });
     },
     readPeerRoster: async () => () => verified.has(panel.id),
-  }), { count: 4, rosterPeers: 1, size: 2, perCharacter: true });
+  }), { count: 4, rosterPeers: 1, size: 2 });
   const read = (source, params = {}) => lanes.read({ source: "page:" + source, params,
     parallelPages: true, signal: new AbortController().signal, generation: 1 });
   await read("identity");
@@ -710,13 +719,13 @@ test("the second Star Rail round rereads the first round's portraits in reverse 
   const readSource = (source, query) => source.read(query);
   const ui = { slot: 0, readSource, openPeer: async () => ({ ui: { slot: 1, readSource }, close: async () => {} }) };
   const names = ["Alpha", "Beta", "Gamma", "Delta", "Echo", "Foxtrot"];
-  const lanes = createPageLanes(ui, panel => ({ url: URL, read: async query => {
+  const lanes = createHsrPageLanes(ui, panel => ({ url: URL, read: async query => {
     if (query.source === "page:identity") return { json: JSON.stringify({ uid: "1", region: "Synthetic" }) };
     if (query.source === "page:roster") return { json: JSON.stringify({ rows: names.map(name => ({ name, level: "Lv.10" })) }) };
     const [name] = query.params.names;
     reads[panel.slot].push(name);
     return { json: JSON.stringify({ details: [{ name }] }) };
-  } }), { count: 2, size: 3, perCharacter: true });
+  } }), { count: 2, size: 3 });
   const run = (source, params = {}) => lanes.read({ source: "page:" + source, params,
     parallelPages: true, signal: new AbortController().signal, generation: 1 });
   await run("identity");
