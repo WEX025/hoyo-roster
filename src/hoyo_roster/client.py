@@ -8,6 +8,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import Protocol
 
+from .models import PAGE_GAMES
 from .errors import (
     ClientProtocolError,
     ClientSourceUnavailable,
@@ -105,7 +106,7 @@ class StdioPort:
         encoded = json_bytes(message, compact=True)
         if len(encoded) > MAX_FRAME_BYTES:
             raise ClientProtocolError()
-        if self.failed or message["id"] in self.pending or len(self.pending) >= 2:
+        if self.failed or message["id"] in self.pending or len(self.pending) >= len(PAGE_GAMES):
             raise ClientProtocolError()
         future = asyncio.get_running_loop().create_future()
         self.pending[message["id"]] = future
@@ -130,7 +131,7 @@ class ClientSession:
     port: ClientPort = field(repr=False)
     session_ref: str | None = field(default=None, init=False, repr=False)
     source_reader: bool = field(default=False, init=False)
-    page_reader: bool = field(default=False, init=False)
+    page_round_reader: bool = field(default=False, init=False)
     _sequence: int = field(default=0, init=False)
 
     async def call(self, method: str, params: dict | None = None):
@@ -204,21 +205,17 @@ class ClientSession:
         result = await self.call("session.attach")
         if not isinstance(result, dict) or set(result) not in (
             {"browser", "source_reader"},
-            {"browser", "source_reader", "page_reader"},
+            {"browser", "source_reader", "page_round_reader"},
         ):
             raise ClientProtocolError()
         if result["browser"] != "client-built-in" or type(result["source_reader"]) is not bool:
             raise ClientProtocolError()
         self.source_reader = result["source_reader"]
-        if type(result.get("page_reader", False)) is not bool:
+        self.page_round_reader = result.get("page_round_reader", False)
+        if type(self.page_round_reader) is not bool or (
+            self.page_round_reader and not self.source_reader
+        ):
             raise ClientProtocolError()
-        self.page_reader = result.get("page_reader", False)
-        if self.page_reader and not self.source_reader:
-            raise ClientProtocolError()
-
-    def require_source_reader(self):
-        if not self.source_reader:
-            raise SourceAdapterMissing()
 
     async def require_sources(self, game, sources):
         """Each game declares the sources required for this operation before any save."""

@@ -29,9 +29,12 @@ def test_guard_runs_status_validation_on_document_files(tmp_path, monkeypatch, c
     monkeypatch.setattr(guard, "PACKAGE", tmp_path / "src/hoyo_roster")
     assert guard.check() == 0
     assert json.loads(capsys.readouterr().out)["status"] == "PASS"
-    status.write_text(STATUS + "\n当前 Windows 完整官网工作流仍为 **未通过**。", encoding="utf-8")
-    assert guard.check() == 1
-    assert "CONFLICTING_CURRENT_PLATFORM_CLAIM" in json.loads(capsys.readouterr().out)["problems"]
+    for claim in ("当前 Windows 完整官网工作流仍为 **未通过**。", "Mac当前版本保持PENDING。"):
+        status.write_text(STATUS + "\n" + claim, encoding="utf-8")
+        assert guard.check() == 1
+        assert (
+            "CONFLICTING_CURRENT_PLATFORM_CLAIM" in json.loads(capsys.readouterr().out)["problems"]
+        )
 
 
 def test_status_requires_exactly_one_table_and_both_platforms():

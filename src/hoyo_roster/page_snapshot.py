@@ -18,6 +18,7 @@ from .errors import (
 )
 from .game_runtime import GameResult, RoleResult
 from .models import OwnedRole
+from .page_source import PAGE_SOURCES
 from .storage.common import AtomicWriteError, MetadataError, atomic_write_metadata, load_metadata
 from .user_workspace import direct_configuration, private_directory
 
@@ -48,7 +49,15 @@ def identity(value, game):
 
 
 def roster(value):
-    if not isinstance(value, dict) or set(value) not in ({"rows"}, {"rows", "excluded_unowned"}):
+    if (
+        not isinstance(value, dict)
+        or "rows" not in value
+        or value.keys() - {"rows", "excluded_unowned", "detail_batch_limit"}
+    ):
+        raise SourceDataInvalid()
+    if "detail_batch_limit" in value and (
+        type(value["detail_batch_limit"]) is not int or not 1 <= value["detail_batch_limit"] <= 1000
+    ):
         raise SourceDataInvalid()
     rows = value["rows"]
     if not isinstance(rows, list) or not rows or len(rows) > 1000:
@@ -67,7 +76,7 @@ def roster(value):
         type(value["excluded_unowned"]) is not int or value["excluded_unowned"] < 0
     ):
         raise SourceDataInvalid()
-    return sorted(result, key=lambda row: row["name"])
+    return result
 
 
 def validate_snapshot(value, game, normalize):
@@ -116,7 +125,7 @@ def validate_snapshot(value, game, normalize):
 
 
 class PageSnapshotStore:
-    """One atomically replaced private snapshot; never touch canonical generations."""
+    """One atomically replaced private snapshot for an official role."""
 
     def __init__(self, config, role, normalize):
         selected = config.storage_root.expanduser()
@@ -181,13 +190,42 @@ class PageSnapshotStore:
         return True
 
 
-async def run_page_game(args, session, *, progress, game, source, normalize, batch_size):
+async def run_page_game(
+    args,
+    session,
+    *,
+    progress,
+    game,
+    source,
+    normalize,
+    batch_size,
+    allow_pending_details=False,
+    round_source=None,
+):
     game_started = time.monotonic()
+    required = PAGE_SOURCES[:1] if args.operation == "discover" else PAGE_SOURCES
+    if round_source is not None:
+        required = (*required, f"page:{round_source}")
+    await session.client.require_sources(game, required)
     print(f"PAGE_GAME_BEGIN={game}", flush=True)
+    checkpoint = getattr(args, "_collection_checkpoint", None)
+    combined = round_source is not None and (
+        checkpoint is None or game not in checkpoint.store.read()["completed"]
+    )
 
-    async def check(*, recheck=False):
+    async def check(*, recheck=False, round_start=True, expected=None):
+        if combined and round_start and not recheck:
+            params = {"uid": expected.uid, "region": expected.region} if expected else None
+            value = await source.read(round_source, params)
+            if (
+                not isinstance(value, dict)
+                or set(value) != {"profile", "roster"}
+                or not isinstance(value["roster"], dict)
+            ):
+                raise SourceDataInvalid()
+            return identity(value["profile"], game), value["profile"], value["roster"]
         value = await source.read("identity", recheck=recheck)
-        return identity(value, game), value
+        return identity(value, game), value, None
 
     async def probe():
         return await check(recheck=True)
@@ -195,9 +233,9 @@ async def run_page_game(args, session, *, progress, game, source, normalize, bat
     async def pinned_check():
         return ((await probe())[0],)
 
-    role, initial_profile = await session.identity(check, probe=probe)
+    role, profile, first_roster = await session.identity(check, probe=probe)
+    initial = (profile, first_roster)
     session.pin(game, (role,), pinned_check)
-    checkpoint = getattr(args, "_collection_checkpoint", None)
     if checkpoint is not None:
         checkpoint.pin(game, role)
     if args.uid is not None and args.uid != role.uid:
@@ -207,40 +245,66 @@ async def run_page_game(args, session, *, progress, game, source, normalize, bat
 
     publish = getattr(args, "_character_event", None)
 
-    async def read_pass(profile, previous=None):
+    def observed_details(chunk, names):
+        if not isinstance(chunk, dict) or not isinstance(chunk.get("details"), list):
+            raise SourceDataInvalid()
+        if set(chunk) != {"details"} and (
+            not (combined or allow_pending_details)
+            or set(chunk) != {"details", "pending"}
+            or not isinstance(chunk["pending"], list)
+            or not chunk["pending"]
+        ):
+            raise SourceDataInvalid()
+        normalized = [normalize(raw) for raw in chunk["details"]]
+        mapped = {item["name"]: item for item in normalized}
+        remaining = [name for name in names if name not in mapped]
+        if (
+            not mapped
+            or len(normalized) != len(mapped)
+            or not mapped.keys() <= set(names)
+            or chunk.get("pending", []) != remaining
+        ):
+            raise SourceDataInvalid()
+        return mapped
+
+    async def read_pass(profile, raw_roster, previous=None):
         params = {"uid": role.uid, "region": role.region}
-        rows = roster(await source.read("roster", params))
+        if raw_roster is None:
+            raw_roster = await source.read("roster", params)
+        observed = roster(raw_roster)
+        limit = min(batch_size, raw_roster.get("detail_batch_limit", batch_size))
+        rows = sorted(observed, key=lambda row: row["name"])
         if previous is not None and rows != previous["roster"]:
             raise SourceDataInvalid()
-        details = []
-        for start in range(0, len(rows), batch_size):
-            batch = rows[start : start + batch_size]
-            names = [row["name"] for row in batch]
-            chunk = await source.read("detail", {**params, "names": names})
-            if (
-                not isinstance(chunk, dict)
-                or set(chunk) != {"details"}
-                or not isinstance(chunk["details"], list)
-            ):
-                raise SourceDataInvalid()
-            mapped = sorted((normalize(raw) for raw in chunk["details"]), key=lambda d: d["name"])
-            if [item["name"] for item in mapped] != names:
-                raise SourceDataInvalid()
-            if any(
-                "level" in item and item["level"] != row["level"]
-                for item, row in zip(mapped, batch, strict=True)
-            ):
-                raise SourceDataInvalid()
-            if previous is not None and mapped != previous["details"][start : start + len(batch)]:
-                raise SourceDataInvalid()
-            details.extend(mapped)
-            if publish:
-                publish(
-                    game,
-                    "PREVIEW" if previous is None else "MATCHED",
-                    [{**row, "detail": detail} for row, detail in zip(batch, mapped, strict=True)],
-                )
-            print(f"PAGE_DETAILS_DONE={len(details)}", flush=True)
+        previous_details = {item["name"]: item for item in previous["details"]} if previous else {}
+        details = {}
+        # Follow the page's visual order for interaction locality. Check both
+        # passes by name and keep the saved snapshot in canonical order.
+        for start in range(0, len(observed), limit):
+            batch = observed[start : start + limit]
+            while batch:
+                names = [row["name"] for row in batch]
+                chunk = await source.read("detail", {**params, "names": names})
+                mapped = observed_details(chunk, names)
+                collected = [row for row in batch if row["name"] in mapped]
+                if any(
+                    mapped[row["name"]].get("level", row["level"]) != row["level"]
+                    for row in collected
+                ):
+                    raise SourceDataInvalid()
+                if previous is not None and any(
+                    item != previous_details[name] for name, item in mapped.items()
+                ):
+                    raise SourceDataInvalid()
+                details.update(mapped)
+                if publish:
+                    publish(
+                        game,
+                        "PREVIEW" if previous is None else "MATCHED",
+                        [{**row, "detail": mapped[row["name"]]} for row in collected],
+                    )
+                print(f"PAGE_DETAILS_DONE={len(details)}", flush=True)
+                batch = [row for row in batch if row["name"] not in mapped]
         return {
             "format": "hoyo-roster-page-v1",
             "game": game,
@@ -248,7 +312,7 @@ async def run_page_game(args, session, *, progress, game, source, normalize, bat
             "scope": "rendered-owned-characters",
             "profile": profile,
             "roster": rows,
-            "details": details,
+            "details": [details[row["name"]] for row in rows],
             "synced_at": "2000-01-01T00:00:00Z",
         }
 
@@ -276,26 +340,27 @@ async def run_page_game(args, session, *, progress, game, source, normalize, bat
 
         progress.update("COLLECTING")
 
-        async def checked_profile():
-            observed_role, profile = await check()
+        async def checked_profile(*, round_start=True):
+            observed_role, profile, raw_roster = await check(round_start=round_start, expected=role)
             if observed_role != role:
                 raise WrongAccount()
-            return profile
+            return profile, raw_roster
 
         async def read_passes():
-            nonlocal initial_profile
+            nonlocal initial
             # Consume the boundary exactly once; any restart needs fresh evidence.
-            profile = initial_profile if initial_profile is not None else await checked_profile()
-            initial_profile = None
+            profile, current_roster = initial if initial is not None else await checked_profile()
+            initial = None
             try:
                 print(f"PAGE_COLLECTION={game}\nPAGE_PASS=1", flush=True)
-                first = await read_pass(profile)
-                middle = await checked_profile()
+                first = await read_pass(profile, current_roster)
+                middle, middle_roster = await checked_profile()
                 if middle != profile:
                     raise SourceDataInvalid()
                 print("PAGE_PASS=2", flush=True)
-                second = await read_pass(middle, first)
-                if await checked_profile() != middle:
+                second = await read_pass(middle, middle_roster, first)
+                final, _ = await checked_profile(round_start=False)
+                if final != middle:
                     raise SourceDataInvalid()
                 return second
             except BaseException:

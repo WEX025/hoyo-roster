@@ -5,22 +5,23 @@ import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createClientHost } from "../src/hoyo_roster/client_host.mjs";
-import { sourceStep, sourceFailure } from "../src/hoyo_roster/client_network.mjs";
+import { sourceStep, sourceFailure } from "../src/hoyo_roster/client_page.mjs";
 import { pumpWindow } from "../src/hoyo_roster/client_runner.mjs";
-import { recordCollection } from "../tools/timed_collection.mjs";
+import { recordCollection } from "../src/hoyo_roster/client_collection.mjs";
 
+const games = ["genshin", "zzz", "hsr"];
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const python = join(root, ".venv", process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const browser = () => ({ tabs: { list: async () => [], get: async () => {}, new: async () => {} } });
 import { record } from "./fixtures_collection_source.mjs";
 
-for (const parallelGames of [undefined, false]) test(`one real worker ${parallelGames === false ? "explicitly serializes" : "defaults to overlapping"} games and commits both double passes`, {timeout:90000}, async () => {
+for (const parallelGames of [undefined, false]) test(`one real worker ${parallelGames === false ? "explicitly serializes" : "defaults to overlapping"} games and commits three double passes`, {timeout:90000}, async () => {
   const parallel = parallelGames !== false;
   const temp = await realpath(await mkdtemp(join(tmpdir(),"hoyo-parallel-")));
   const active = new Set(), starts = [], reads = [], completions = [], characters = [];
   let peak = 0, insidePump = false, observedIndependentCommit = false;
-  const host = createClientHost(browser(), { pageReader:true, readSource:async q=>{
+  const host = createClientHost(browser(), { readSource:async q=>{
     assert.ok(insidePump);
     assert.equal(active.has(q.game),false);
     active.add(q.game);peak=Math.max(peak,active.size); starts.push(performance.now());reads.push([q.game,q.source]);
@@ -29,10 +30,11 @@ for (const parallelGames of [undefined, false]) test(`one real worker ${parallel
         // Keep the identity open across timing windows until the peer has saved.
         const deadline = performance.now() + 35000;
         while (recorder.gameStates().zzz !== "COMPLETED" && performance.now() < deadline) await sleep(20);
-        assert.deepEqual(recorder.gameStates(), { genshin: "CHECKING_IDENTITY", zzz: "COMPLETED" });
+        assert.equal(recorder.gameStates().genshin, "CHECKING_IDENTITY");
+        assert.equal(recorder.gameStates().zzz, "COMPLETED");
         observedIndependentCommit = true;
       }
-      await sleep(q.game === "genshin" ? 2250 : 20);
+      await sleep(q.game === "genshin" ? 2250 : parallel && q.source === "page:identity" ? 1250 : 20);
       q.signal.throwIfAborted();
       return record(q.game, q.source);
     }
@@ -53,22 +55,22 @@ for (const parallelGames of [undefined, false]) test(`one real worker ${parallel
     }
     const result=await task.completion;
     assert.equal(result.code,0,result.events.join("\n"));
-    assert.equal(peak,parallel ? 2 : 1);
+    assert.equal(peak,parallel ? 3 : 1);
     assert.equal(observedIndependentCommit, parallel);
     assert.equal(completions[0],parallel ? "zzz" : "genshin","replies must stay correlated in either mode");
     if (parallel) for (let n=1; n<starts.length; n++) {
       const minimum=reads[n][0]===reads[n-1][0] ? 1995 : 995;
       assert.ok(starts[n]-starts[n-1]>=minimum);
     }
-    for(const game of ["genshin","zzz"]){
+    for(const game of games){
       assert.equal(reads.filter(([g,s])=>g===game&&s==="page:roster").length,2);
       assert.equal(reads.filter(([g,s])=>g===game&&s==="page:detail").length,2);
     }
-    assert.equal(result.events.filter(x=>x==="COMMIT_STATE=COMMITTED").length,2);
+    assert.equal(result.events.filter(x=>x==="COMMIT_STATE=COMMITTED").length,games.length);
     assert.ok(result.events.includes("TASK_STATUS=PASS"));
     assert.ok(result.events.some(x=>x.startsWith("CLIENT_TIMING=")));
-    assert.deepEqual(result.gameStates, { genshin: "COMPLETED", zzz: "COMPLETED" });
-    for (const game of ["genshin", "zzz"]) {
+    assert.deepEqual(result.gameStates, Object.fromEntries(games.map(game => [game, "COMPLETED"])));
+    for (const game of games) {
       const batches = characters.filter(event => event.game === game);
       assert.deepEqual(batches.map(event => event.state), ["PREVIEW", "MATCHED", "COMMITTED"]);
       assert.deepEqual(batches[0].records, batches[1].records);
@@ -84,32 +86,32 @@ for (const parallelGames of [undefined, false]) test(`one real worker ${parallel
   }finally{if(!task.status().done){task.cancel();await task.completion;}await rm(temp,{recursive:true,force:true});}
 });
 
-test("cancelling an overlapped worker aborts both sources and discards late replies", {timeout:15000}, async () => {
+test("cancelling an overlapped worker aborts all three sources and discards late replies", {timeout:15000}, async () => {
   const temp = await realpath(await mkdtemp(join(tmpdir(),"hoyo-parallel-cancel-")));
   const calls = [], release = [];
-  const host = createClientHost(browser(), {pageReader:true,readSource:q=>new Promise(resolve=>{
+  const host = createClientHost(browser(), {readSource:q=>new Promise(resolve=>{
     calls.push(q);release.push(()=>resolve(record(q.game,q.source)));
   })});
   const task=host.startTask({python,cwd:root,parallelGames:true,runtimeRoot:join(temp,"runtime"),storageRoot:join(temp,"results")});
   try{
     const pumping=pumpWindow(task);
     const deadline=Date.now()+7000;
-    while(calls.length<2&&Date.now()<deadline)await sleep(10);
-    assert.equal(calls.length,2);
+    while(calls.length<3&&Date.now()<deadline)await sleep(10);
+    assert.equal(calls.length,3);
     task.cancel();
     await pumping;
     const result=await task.completion;
     assert.equal(result.code,1);
-    assert.deepEqual(result.gameStates, { genshin: "CANCELLED", zzz: "CANCELLED" });
+    assert.deepEqual(result.gameStates, Object.fromEntries(games.map(game => [game, "CANCELLED"])));
     assert.ok(calls.every(q=>q.signal.aborted));
     release.forEach(fn=>fn());
     await sleep(20);
-    assert.equal(calls.length,2);
+    assert.equal(calls.length,3);
     assert.equal(result.events.includes("TASK_STATUS=PASS"),false);
   }finally{if(!task.status().done){task.cancel();await task.completion;}await rm(temp,{recursive:true,force:true});}
 });
 
-test("startup authentication drains the stale page action before login and resumes both games", {timeout:90000}, async () => {
+test("startup authentication drains the stale page action before login and resumes all games", {timeout:90000}, async () => {
   const temp = await realpath(await mkdtemp(join(tmpdir(), "hoyo-parallel-login-")));
   let peerDrained = false, confirmations = 0;
   const page = { id: "login", markHandoff: async () => assert.ok(peerDrained) };
@@ -117,7 +119,7 @@ test("startup authentication drains the stale page action before login and resum
     get: async () => page, new: async () => { throw Error("unexpected new login tab"); } };
   let firstGame, probes = 0;
   const business = [];
-  const host = createClientHost({ tabs }, { pageReader: true, readSource: query => sourceStep(query, async q => {
+  const host = createClientHost({ tabs }, { readSource: query => sourceStep(query, async q => {
     if (!q.generation) {
       assert.equal(q.source, "page:identity");
       if (firstGame) {
@@ -154,10 +156,9 @@ test("startup authentication drains the stale page action before login and resum
     const result = await task.completion;
     assert.equal(result.code, 0, result.events.join("\n"));
     assert.equal(confirmations, 1);
-    assert.equal(probes, 1);
-    assert.ok(result.events.includes("COLLECTION_MODE=PARALLEL"));
-    assert.ok(!result.events.includes("COLLECTION_MODE=SERIAL_RECOVERY"));
-    for (const game of ["genshin", "zzz"]) {
+    assert.ok(probes >= 1);
+    assert.deepEqual(result.events.filter(event => event.startsWith("COLLECTION_MODE=")), ["COLLECTION_MODE=PARALLEL"]);
+    for (const game of games) {
       for (const source of ["page:roster", "page:detail"]) {
         assert.equal(business.filter(s => s.game === game && s.source === source).length, 2);
       }
@@ -171,17 +172,15 @@ test("startup authentication drains the stale page action before login and resum
 
 test("a transient identity failure refreshes only its own game while its peer completes", {timeout:20000}, async () => {
   const temp = await realpath(await mkdtemp(join(tmpdir(), "hoyo-local-login-")));
-  let peer, peerFinished = false, probes = 0;
-  const host = createClientHost(browser(), { pageReader: true, readSource: async q => {
+  let peerFinished = false, probes = 0;
+  const host = createClientHost(browser(), { readSource: async q => {
     assert.equal(q.generation, 0);
     assert.equal(q.source, "page:identity");
-    if (!peer) {
-      peer = q.game;
+    if (q.game === "genshin") {
       await sleep(5500);
       q.signal.throwIfAborted();
       peerFinished = true;
-    } else {
-      assert.notEqual(q.game, peer);
+    } else if (q.game === "zzz") {
       if (!q.recheck) throw sourceFailure("AUTHENTICATION_REQUIRED");
       probes++;
     }
@@ -203,7 +202,7 @@ test("a transient identity failure refreshes only its own game while its peer co
 
 test("staggering shortens cross-game launches and preserves same-game spacing", {timeout:50000}, async () => {
   const temp = await realpath(await mkdtemp(join(tmpdir(), "hoyo-stagger-")));
-  const host = createClientHost(browser(), {pageReader:true, readSource:async q=>record(q.game,q.source)});
+  const host = createClientHost(browser(), {readSource:async q=>record(q.game,q.source)});
   const task = host.startTask({python,cwd:root,
     runtimeRoot:join(temp,"runtime"),storageRoot:join(temp,"results")});
   try {

@@ -1,24 +1,23 @@
 """Independent games over one host-attached, globally throttled client session."""
 
 import asyncio
-import importlib
 
 from .auth import SessionService, ParallelRecoveryRequired
 from .client import ClientSession
-from .errors import OperationError, ClientBrowserRequired
-from .user_workspace import WorkspaceError, direct_configuration
+from .errors import OperationError, ClientBrowserRequired, WorkspaceError
+from .user_workspace import direct_configuration
 from .game_runtime import GameResult, stops_account
+from .games import page_collector
 from .progress import GameProgress
-
-SUPPORTED_GAMES = ("genshin", "zzz")
+from .models import PAGE_GAMES
 
 
 async def execute_game(args, session, progress):
     game = progress.game
     progress.update("CHECKING_IDENTITY")
-    module = importlib.import_module("hoyo_roster.games." + game + ".entry")
+    collector = page_collector(game)
     try:
-        result = await module.run(args, session, progress)
+        result = await collector.run(args, session, progress)
     except OperationError as error:
         result = GameResult(
             game,
@@ -31,10 +30,9 @@ async def execute_game(args, session, progress):
         result = GameResult(
             game, "FAIL", error_code=str(error), stop_account=stops_account(error, str(error))
         )
-    if result.status == "PASS":
-        state = "VERIFIED" if args.operation == "discover" else "COMPLETED"
-    else:
-        state = "FAILED" if result.failed else "NO_ROLES"
+    state = (
+        "FAILED" if result.failed else ("VERIFIED" if args.operation == "discover" else "COMPLETED")
+    )
     progress.update(state)
     return result
 
@@ -101,26 +99,21 @@ async def parallel_games(args, session, games):
 async def run_task(args, client=None):
     if args.operation not in {"sync", "discover", "login"}:
         raise WorkspaceError("ARGUMENTS_INVALID")
-    if args.game == "hsr":
-        raise WorkspaceError("GAME_PAUSED")
-    games = SUPPORTED_GAMES if args.game in {None, "all"} else (args.game,)
+    all_games = args.game in {None, "all"}
+    games = PAGE_GAMES if all_games else (args.game,)
     if args.uid is not None and args.game is None:
         raise WorkspaceError("GAME_REQUIRED")
     if args.uid is not None and len(games) != 1:
         raise WorkspaceError("ARGUMENTS_INVALID")
     if args.uid is not None:
         direct_configuration(args.game, args.uid, storage_root=args.storage_root)
-    if args.run_id is not None:
-        raise WorkspaceError("UNEXPECTED_CANDIDATE_RUN_ID")
-    if args.generation is not None:
-        raise WorkspaceError("UNEXPECTED_GENERATION")
     if client is None:
         raise ClientBrowserRequired()
     if not isinstance(client, ClientSession):
         raise ClientBrowserRequired()
     cross_interval = getattr(args, "cross_game_interval_ms", None)
     if cross_interval not in (None, 2000) and (
-        args.operation != "sync" or len(games) != 2 or not getattr(args, "parallel_games", True)
+        args.operation != "sync" or not all_games or not getattr(args, "parallel_games", True)
     ):
         raise WorkspaceError("WORKFLOW_OPTIONS_INVALID")
     if getattr(args, "collection_run", None) is not None:
@@ -139,19 +132,18 @@ async def run_task(args, client=None):
             raise WorkspaceError("WORKFLOW_OPTIONS_INVALID")
         cross_interval = saved_interval
         args._collection_checkpoint = checkpoint
-    progress = {game: GameProgress(game) for game in games}
+    progress = {}
     results = []
     try:
         async with SessionService(client, args.runtime_root) as session:
-            if getattr(args, "_collection_checkpoint", None) is not None and not client.page_reader:
-                raise WorkspaceError("WORKFLOW_PAGE_READER_REQUIRED")
             if args.operation == "login":
                 await session.recover()
                 print("LOGIN_STATUS=USER_CONFIRMED", flush=True)
                 return 0
+            progress = {game: GameProgress(game) for game in games}
             if (
                 getattr(args, "parallel_games", True)
-                and session.client.page_reader
+                and session.client.source_reader
                 and len(games) > 1
             ):
                 if args.operation == "sync":
@@ -183,6 +175,4 @@ async def run_task(args, client=None):
         and any(r.status == "PASS" for r in results)
     )
     print("TASK_STATUS=" + ("PASS" if success else "FAIL"), flush=True)
-    if results and all(r.status == "NO_ROLES" for r in results):
-        print("ERROR_CODE=NO_OWNED_ROLES\nCOLLECTION_STATUS=NOT_COLLECTED", flush=True)
     return 0 if success else 1

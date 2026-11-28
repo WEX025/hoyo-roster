@@ -5,20 +5,19 @@ build-backend = "hatchling.build"
 [project]
 name = "hoyo-roster"
 version = "0.1.0rc1"
-description = "Private Genshin/ZZZ snapshot tooling with client browser source readers; HSR paused"
+description = "Private Genshin, ZZZ and Star Rail snapshots from the client browser"
 readme = "README.md"
 requires-python = "==3.12.*"
 license = "MIT"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md", "third_party/*"]
 authors = [{name = "WEX025"}]
-dependencies = ["jsonschema==4.25.0", "referencing==0.36.2", "rfc3339-validator==0.1.4", "portalocker==3.2.0", "platformdirs==4.5.0", "pywin32==311; sys_platform == 'win32'"]
+dependencies = ["portalocker==3.2.0", "platformdirs==4.5.0", "pywin32==311; sys_platform == 'win32'"]
 
 [project.optional-dependencies]
 dev = ["pytest==8.4.1", "ruff==0.12.7", "build==1.6.1"]
 
 [project.scripts]
 hoyo-roster = "hoyo_roster.cli:main"
-hoyo-roster-analyze = "hoyo_roster.collection_analysis:main"
 hoyo-roster-workflow = "hoyo_roster.collection_control:main"
 
 [tool.hatch.build.targets.wheel]

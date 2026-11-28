@@ -4,9 +4,10 @@ import { runInNewContext } from "node:vm";
 import { createGenshinPageSource } from "../src/hoyo_roster/games/genshin/page_source.mjs";
 import { createMetrics } from "../src/hoyo_roster/client_metrics.mjs";
 
-function fixture({ delayedSelection = false, delayedBack = false, delayedLabels = false, missedClicks = 0, clickError = null } = {}) {
-  const selected = new Set(), names = ["Alpha", "Beta", "Gamma", "Delta"];
-  const counts = { reload: 0, back: 0, clicks: 0, markerReads: 0 };
+function fixture({ delayedSelection = false, delayedBack = false, delayedLabels = false, missedClicks = 0, clickError = null,
+  names = ["Alpha", "Beta", "Gamma", "Delta"], hitTestClicks = false, unsupported = null } = {}) {
+  const selected = new Set();
+  const counts = { reload: 0, back: 0, clicks: 0, markerReads: 0, paintedClicks: 0 };
   const pending = [];
   function advanceMarkers() {
     for (const action of [...pending]) if (--action.reads === 0) {
@@ -16,6 +17,7 @@ function fixture({ delayedSelection = false, delayedBack = false, delayedLabels 
   let edit = false, nickname = "Synthetic", current, blocker = "none";
   let backReads = 0;
   let hiddenReads = 0;
+  let noticeReads = null;
   const role = { uid: "123456789", nickname: "Synthetic", region: "Synthetic region" };
   const inputs = value => [{ value: String(value) }, { value: "90" }];
   const cards = names.map(name => ({
@@ -33,16 +35,35 @@ function fixture({ delayedSelection = false, delayedBack = false, delayedLabels 
       innerText: category + "\nSynthetic skill", querySelectorAll: () => inputs(1),
     })),
   }));
-  const document = { querySelector: () => ({}), querySelectorAll: selector => selector === ".character-item" ? cards : containers() };
+  const labels = names.map((textContent, index) => {
+    const label = { textContent, getClientRects: () => !edit && hiddenReads-- <= 0 ? [{}] : [],
+      getBoundingClientRect: () => ({ x: index, y: 1, width: 0, height: 0 }),
+      contains: element => element === label,
+      closest: selector => selector === ".character-item" ? { contains: () => false } : null };
+    return label;
+  });
+  const document = { querySelector: () => ({}), querySelectorAll: selector => {
+    if (selector === ".character-item") return cards;
+    if (selector === ".character-item p.gt-mobile-caption-c2-3") return labels;
+    return containers();
+  }, elementFromPoint: x => {
+    const currentBlocker = blocker;
+    if (blocker === "closing") blocker = "none";
+    if (currentBlocker === "none") return hitTestClicks ? labels[x] : null;
+    return { closest: selector => (selector === ".character-popper") === (currentBlocker === "hover") ? {} : null };
+  } };
   const target = name => ({ text: name, evaluate: async () => {
     if(name === "已拥有")return true;
-    const state={hover:blocker === "hover",blocked:blocker !== "none"};
+    const state={point:hitTestClicks && blocker === "none" ? [names.indexOf(name), 1] : null,
+      hover:blocker === "hover",blocked:blocker !== "none"};
     if(blocker === "closing")blocker="none";
     return state;
-  }, isVisible: async () => !edit && (name === "已拥有" || hiddenReads-- <= 0),
+  }, isVisible: async () => name === unsupported?.reason
+    ? noticeReads !== null && ++noticeReads >= 3 : !edit && (name === "已拥有" || hiddenReads-- <= 0),
     click: async () => {
       if (name === "选择角色") { blocker = "none"; return; }
       counts.clicks++;
+      if (name === unsupported?.name) { noticeReads = 0; return; }
       if (missedClicks-- > 0) return;
       const toggle = () => { if (selected.has(name)) selected.delete(name); else selected.add(name); };
       if (delayedSelection) pending.push({ reads: 3, toggle }); else toggle();
@@ -52,9 +73,11 @@ function fixture({ delayedSelection = false, delayedBack = false, delayedLabels 
     back: async () => { counts.back++; edit = false; backReads = delayedBack ? 3 : 0; hiddenReads = delayedLabels ? 3 : 0; },
     url: async () => "https://act.mihoyo.com/ys/event/calculator/index.html#/character" + (edit || backReads-- > 0 ? "/edit" : ""),
     playwright: {
-      evaluate: async fn => {
+      evaluate: async (fn, argument) => {
         advanceMarkers();
-        return runInNewContext("(" + fn.toString() + ")()", { document });
+        return runInNewContext("(" + fn.toString() + ")(argument)", {
+          document, argument, getComputedStyle: () => ({ visibility: "visible" }),
+        });
       },
       domSnapshot: async () => "Synthetic state",
       getByText: target,
@@ -70,8 +93,15 @@ function fixture({ delayedSelection = false, delayedBack = false, delayedLabels 
           } }),
       }),
     } };
+  if (hitTestClicks) tab.ax = { click: async ([index]) => {
+    counts.paintedClicks++;
+    await target(names[index]).click();
+  } };
   current = tab;
-  const ui = { page: async () => current, navigate: async selected => { await selected.reload(); return selected; }, identity: async () => ({ ...role }),
+  const ui = { page: async () => current, navigate: async (selected, _url, _signal, { reload = false } = {}) => {
+    if (reload) await selected.reload(); else edit = false;
+    return selected;
+  }, identity: async () => ({ ...role }),
     assertIdentity: (a, b) => { if (a.uid !== b.uid || a.region !== b.region) throw Object.assign(new Error(), { code: "WRONG_ACCOUNT" }); },
     call: async (signal, action) => { signal.throwIfAborted(); const result = await action(); signal.throwIfAborted(); return result; },
     measure: async (_name, signal, action) => ui.call(signal, action),
@@ -84,11 +114,14 @@ function fixture({ delayedSelection = false, delayedBack = false, delayedLabels 
       }
       throw Object.assign(new Error("synthetic wait"), { code: "SOURCE_REQUEST_NOT_OBSERVED" });
     },
-    click: async (_tab, locator, signal) => { await ui.call(signal, locator.click); return "Synthetic state"; },
+    click: async (_tab, locator, signal) => {
+      await ui.call(signal, locator.click);
+      return unsupported && locator.text === unsupported.name ? unsupported.reason : "Synthetic state";
+    },
     record: (_game, _url, _surface, data) => data,
   };
   const reader = createGenshinPageSource(ui);
-  const query = (source, extra = {}, generation = 0) => ({ source, params: { uid: role.uid, region: role.region, ...extra }, body: null, generation, signal: new AbortController().signal });
+  const query = (source, extra = {}, generation = 0) => ({ source, params: { uid: role.uid, region: role.region, ...extra }, generation, signal: new AbortController().signal });
   return { counts, reader, query, selected, setUid: uid => { role.uid = uid; }, setBlocker: value => { blocker = value; }, setNickname: n => { nickname = n; }, replacePage: () => { current = { ...tab, id: "replacement" }; } };
 }
 
@@ -105,6 +138,58 @@ test("Genshin reuses only the current round, reconciles selected cards and retur
   assert.equal(f.counts.markerReads, 6); // One targeted read per settled toggle.
   await f.reader.read(f.query("page:roster"));
   assert.equal(f.counts.reload, 2); // A second pass must prepare fresh observations.
+});
+
+test("a freshly opened Genshin page verifies its role and roster without a second navigation", async () => {
+  const f = fixture();
+  const observed = await f.reader.preparePeerRoster(f.query("page:roster"));
+  assert.equal(observed.identity.uid, f.query("page:roster").params.uid);
+  assert.equal(observed.result.rows.length, 4);
+  assert.equal(f.counts.reload, 0);
+});
+
+test("Genshin returns the same eight details as two groups of four", async () => {
+  const names = Array.from({length: 8}, (_, n) => `Synthetic-${n}`);
+  const batched = fixture({ names, hitTestClicks: true });
+  const split = fixture({ names });
+  for (const f of [batched, split]) await f.reader.read(f.query("page:roster"));
+  const combined = await batched.reader.read(batched.query("page:detail", { names }));
+  const first = await split.reader.read(split.query("page:detail", { names: names.slice(0, 4) }));
+  const second = await split.reader.read(split.query("page:detail", { names: names.slice(4) }));
+  assert.equal(JSON.stringify(combined.details), JSON.stringify([...first.details, ...second.details]));
+  assert.equal(batched.counts.paintedClicks, 8);
+  assert.equal(batched.counts.back, 0);
+  assert.equal(split.counts.back, 1);
+});
+
+test("parallel Genshin batches observe a fresh owned selector before choosing the next group", async () => {
+  const f = fixture();
+  await f.reader.read(f.query("page:roster"));
+  const read = names => f.reader.read({ ...f.query("page:detail", { names }), parallelPages: true });
+  await read(["Alpha", "Beta"]);
+  const second = await read(["Gamma", "Delta"]);
+  assert.deepEqual(second.details.map(item => item.name), ["Gamma", "Delta"]);
+  assert.equal(f.counts.back, 0);
+  assert.equal(f.counts.reload, 2);
+  assert.equal(f.counts.clicks, 4);
+});
+
+test("Genshin keeps the unsupported owned row in a full batch", async () => {
+  const unsupported = {
+    name: "奇偶·女性",
+    reason: "完成特定任务可达成奇偶突破、升级条件，养成计算器中暂不支持奇偶相关的计算",
+  };
+  const supported = Array.from({length: 7}, (_, n) => `Synthetic-${n}`);
+  const names = [...supported.slice(0, 3), unsupported.name, ...supported.slice(3)];
+  const f = fixture({ names, unsupported, hitTestClicks: true });
+  await f.reader.read(f.query("page:roster"));
+  const result = await f.reader.read(f.query("page:detail", { names }));
+  assert.equal(result.details.length, names.length);
+  assert.deepEqual(result.details.find(detail => detail.name === unsupported.name),
+    { ...unsupported, status: "unsupported" });
+  assert.deepEqual(Array.from(result.details.filter(detail => detail.synced), detail => detail.name),
+    supported);
+  assert.deepEqual([...f.selected], supported);
 });
 
 test("Genshin refuses stale login generations, replaced pages and an observed changed nickname", async () => {
@@ -235,14 +320,17 @@ test("active runner pumps only single requests and hands back login questions im
   assert.equal(pumps, 1);
 });
 
-test("ZZZ reuses a roster and verifies both changed and already-active owned cards", async () => {
+for (const clipped of [false, true]) test(`ZZZ reuses a roster and verifies the selected owned card (clipped=${clipped})`, async () => {
   const { createZzzPageSource } = await import("../src/hoyo_roster/games/zzz/page_source.mjs");
   const role = { uid: "123456789", region: "Synthetic", nickname: "Synthetic" };
-  let contentClicks = 0;
-  let opened = false, currentName = "Initial", scans = 0, reloads = 0;
-  const rect = () => ({ width: 100, height: 100 });
+  let captionClicks = 0, readyChecks = 0;
+  let opened = false, currentName = "Initial", scans = 0, reloads = 0, captionPrepared = false;
+  const rect = () => ({ x: 0, y: 0, width: 100, height: 100 });
+  const header = { textContent: "选择代理人", getBoundingClientRect: rect, contains: () => true };
   const cardFor = name => ({ getBoundingClientRect: rect,
     contains: () => true, querySelector: selector => selector === ".gt-card__content.active" ? (name === currentName ? {} : null) : { textContent: name, getBoundingClientRect: rect },
+    closest: selector => selector === ".gt-dialog__main" ? { querySelector: () => header } :
+      clipped && !captionPrepared ? { getBoundingClientRect: () => ({ left: 0, right: 100, top: 0, bottom: 30 }) } : null,
     innerText: "Lv.50 " + name });
   const marker = text => ({ textContent: text, children: [], getBoundingClientRect: rect,
     parentElement: { innerText: text + " synthetic " + currentName, parentElement: { innerText: text + " synthetic " + currentName } },
@@ -255,18 +343,21 @@ test("ZZZ reuses a roster and verifies both changed and already-active owned car
     return [];
   } };
   const target = name => ({ isVisible: async () => name === "选择代理人" ? opened : true,
-    click: async () => { opened = name === "Beta" && currentName !== name; currentName = name; } });
+    click: async () => {
+      captionClicks++;
+      assert.ok(readyChecks > 0);
+      captionPrepared = true;
+      opened = name === "Beta" && currentName !== name;
+      currentName = name;
+    } });
   const tab = { id: "synthetic", reload: async () => { reloads++; }, url: async () => "https://act.mihoyo.com/zzz/gt/character-builder-h/index.html#/",
-    playwright: { evaluate: async (fn, arg) => runInNewContext("(" + fn.toString() + ")(arg)", { document, arg }),
+    playwright: { evaluate: async (fn, arg) => runInNewContext("(" + fn.toString() + ")(arg)", {
+      document, arg, innerWidth: 1280, innerHeight: 720,
+    }),
       getByRole: () => ({ isVisible: async () => false }), getByText: target,
-      locator: () => ({ click: async () => { opened = true; }, filter: ({ has }) => ({
+      locator: () => ({ click: async () => { opened = true; captionPrepared = false; }, filter: ({ has }) => ({
         isVisible: async () => opened, innerText: async () => "Lv.50 " + has.text,
         evaluate: async fn => runInNewContext("(" + fn.toString() + ")(card)", { card: cardFor(has.text), getComputedStyle: () => ({ visibility: "visible" }) }),
-        locator: selector => ({click: async () => {
-          assert.equal(selector, ".gt-card__content");
-          contentClicks++;
-          await target(has.text).click();
-        }}),
         getByText: target,
       }) }),
     } };
@@ -275,25 +366,38 @@ test("ZZZ reuses a roster and verifies both changed and already-active owned car
   tab.playwright.getByText = name => ({ ...oldTarget(name), text: name });
   const ui = { page: async () => tab, navigate: async selected => { await selected.reload(); return selected; }, identity: async () => role, assertIdentity: () => {},
     call: async (signal, fn) => { signal.throwIfAborted(); return fn(); },
-    measure: async (_name, _signal, fn) => fn(),
+    measure: async (name, _signal, fn) => {
+      const result = await fn();
+      if (name === "zzz.caption-ready") readyChecks++;
+      return result;
+    },
     click: async (_tab, locator) => { await locator.click(); return "当前技能等级"; },
-    wait: async (_signal, read, accept) => { const value = await read(); assert.ok(accept(value)); return value; },
+    wait: async (_signal, read, accept) => {
+      const value = await read();
+      if (!accept(value)) throw Object.assign(new Error("Synthetic missed acknowledgement"), { code: "SOURCE_REQUEST_NOT_OBSERVED" });
+      return value;
+    },
     record: (_game, _url, _surface, value) => value,
   };
   const source = createZzzPageSource(ui);
-  const query = (kind, names) => ({ source: "page:" + kind, body: null, generation: 0, signal: new AbortController().signal,
+  const query = (kind, names) => ({ source: "page:" + kind, generation: 0, signal: new AbortController().signal,
     params: { uid: role.uid, region: role.region, ...(names ? { names } : {}) } });
   await source.read(query("roster"));
   const first = await source.read(query("detail", ["Alpha"]));
-  const second = await source.read(query("detail", ["Beta"]));
+  const batch = await source.read(query("detail", ["Alpha", "Beta"]));
   assert.equal(first.details[0].name, "Alpha"); assert.equal(first.details[0].display_name, "Alpha");
-  assert.equal(second.details[0].name, "Beta"); assert.equal(second.details[0].display_name, "Beta");
-  assert.ok(second.details[0].current_skills.includes("Beta"));
+  assert.deepEqual(batch.details[0], first.details[0]);
+  assert.equal(batch.details[1].name, "Beta"); assert.equal(batch.details[1].display_name, "Beta");
+  assert.ok(batch.details[1].current_skills.includes("Beta"));
+  for (const names of [["Beta", "Beta"], ["Beta", "Unknown"]]) {
+    await assert.rejects(source.read(query("detail", names)), {code:"SOURCE_DATA_INVALID"});
+  }
   const repeated = await source.read(query("detail", ["Beta"]));
   assert.equal(repeated.details[0].display_name, "Beta");
   assert.ok(repeated.details[0].current_skills.includes("Beta"));
   assert.equal(scans, 1);
-  assert.equal(contentClicks, 3);
+  assert.equal(captionClicks, 5);
+  assert.equal(readyChecks, 4);
   role.uid = "987654321";
   assert.equal((await source.read({ ...query("identity"), params: {} })).uid, "987654321");
   assert.equal(reloads, 1); // Only the roster refreshed; identity reopened its live panel.

@@ -1,4 +1,4 @@
-"""Honest rendered-page observations; these are never API response envelopes."""
+"""Read and validate observations from registered official pages."""
 
 from urllib.parse import urlsplit
 import json
@@ -16,6 +16,7 @@ class PageSource:
         self.surfaces = {
             "identity": "role-selector",
             "roster": "owned-selector",
+            "round": "round-profile-and-owned-roster",
             "detail": detail_surface,
         }
         self.fragments = tuple(fragments) if fragments is not None else (urlsplit(url).fragment,)
@@ -51,7 +52,6 @@ class PageSource:
                     "source": "page:" + operation,
                     **({"recheck": True} if recheck else {}),
                     "params": params or {},
-                    "body": None,
                 },
                 generation=generation,
             )

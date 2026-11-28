@@ -30,7 +30,7 @@ const spans = [];
 const driver = createWorkflowDriver({ directory, initial, control, startSession: async data => {
   const metrics = createMetrics();
   const host = createClientHost({ tabs: { list: async()=>[], get:async()=>{}, new:async()=>{} } },
-    { pageReader: true, readSource: q => metrics.measure("source.read", async () => {
+    { readSource: q => metrics.measure("source.read", async () => {
       reads.push([q.game, q.source]);
       const span = { game: q.game, start: performance.now(), end: null }; spans.push(span);
       if (mode === "parallel") await new Promise(resolve => setTimeout(resolve, 2150));

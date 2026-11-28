@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pumpSlice } from "../src/hoyo_roster/client_runner.mjs";
-import { recordCollection, startTimedCollection } from "../tools/timed_collection.mjs";
+import { recordCollection } from "../src/hoyo_roster/client_collection.mjs";
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 function fixture() {
@@ -88,10 +88,4 @@ test("pump/log initialization failure cancels, reaps and restores page settings"
       assert.equal(f.counts().released, 1);
     } finally { await rm(directory, { recursive: true, force: true }); }
   }
-});
-
-test("preflight failure never touches the browser", async () => {
-  const browser = new Proxy({}, { get() { throw new Error("browser touched"); } });
-  await assert.rejects(startTimedCollection(browser, { python: "/nonexistent/synthetic-python",
-    directory: "/nonexistent/synthetic-run", runtimeRoot: "/nonexistent/runtime" }), /COLLECTION_PREFLIGHT_FAILED/);
 });

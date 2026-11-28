@@ -10,12 +10,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 from hoyo_roster import platform_io as io
-from hoyo_roster.cli import CONTRACT_ROOT
 from hoyo_roster.auth import runtime_scope
-from hoyo_roster.storage.common import tree_digest
-from hoyo_roster.games.genshin.candidate import candidate_policy
-
-from hoyo_roster.user_workspace import LocalSnapshotStore, direct_configuration
+from hoyo_roster.games.genshin.page import CATEGORIES, normalize
+from hoyo_roster.models import OwnedRole
+from hoyo_roster.page_snapshot import PageSnapshotStore
+from hoyo_roster.user_workspace import direct_configuration
 
 
 def check() -> None:
@@ -29,10 +28,29 @@ def check() -> None:
             value = str(path)
             return Path(value[4:]) if os.name == "nt" and value.startswith("\\\\?\\") else path
 
-        config = direct_configuration("genshin", "123456789", storage_root=ordinary(result))
-        store = LocalSnapshotStore(
-            CONTRACT_ROOT, config, "genshin", candidate_policy=candidate_policy()
-        )
+        role = OwnedRole("genshin", "123456789", "Synthetic region")
+        config = direct_configuration(role.game, role.uid, storage_root=ordinary(result))
+        store = PageSnapshotStore(config, role, normalize)
+        snapshot = {
+            "format": "hoyo-roster-page-v1",
+            "game": role.game,
+            "state": "partial",
+            "scope": "rendered-owned-characters",
+            "profile": {"uid": role.uid, "nickname": "Synthetic", "region": role.region},
+            "roster": [{"name": "Synthetic", "level": 1}],
+            "details": [
+                {
+                    "name": "Synthetic",
+                    "level": 1,
+                    "skills": [
+                        {"category": kind, "name": "Synthetic", "displayed_level": 1}
+                        for kind in CATEGORIES
+                    ],
+                    "weapon": None,
+                }
+            ],
+            "synced_at": "2026-11-28T00:00:00Z",
+        }
         code = """import sys, portalocker
 from pathlib import Path
 from hoyo_roster.platform_io import exclusive_lock
@@ -50,33 +68,24 @@ except portalocker.exceptions.LockException:
                 ).returncode
                 == 23
             )
-            old = store._install(None)
-            digest = tree_digest(old)
+            assert store.save(snapshot)
+            before = store.current_file.read_bytes()
+            updated = {
+                **snapshot,
+                "roster": [{"name": "Synthetic", "level": 2}],
+                "details": [{**snapshot["details"][0], "level": 2}],
+            }
             with patch.object(io, "sync_file", side_effect=OSError("synthetic flush failure")):
                 try:
-                    store._install(None)
+                    store.save(updated)
                 except OSError:
                     pass
                 else:
                     raise AssertionError("flush failure was ignored")
-            assert store.current() == old and tree_digest(old) == digest
-            import hoyo_roster.user_workspace as workspace
-
-            remove = workspace.remove_owned_tree
-
-            def fail_cleanup(path):
-                if path == old:
-                    raise OSError("synthetic cleanup failure")
-                return remove(path)
-
-            with patch.object(workspace, "remove_owned_tree", side_effect=fail_cleanup):
-                new = store._install(None)
-            assert store.cleanup_pending and store.commit_state == "COMMITTED"
-            assert old.exists() and store.current() == new
-            assert store.recover() == new and not old.exists()
-            assert not store.cleanup_pending
-            for item in (new, *new.rglob("*")):
-                assert io.private(item)
+            assert store.current_file.read_bytes() == before
+            assert store.save(updated)
+            assert not store.save(updated)
+            assert io.private(store.root) and io.private(store.current_file)
         assert (
             subprocess.run([sys.executable, "-c", code, str(lock)], capture_output=True).returncode
             == 0
@@ -97,22 +106,12 @@ except portalocker.exceptions.LockException:
             ).returncode
             == 0
         )
-        args = [
-            sys.executable,
-            "-m",
-            "hoyo_roster",
-            "--game",
-            "genshin",
-            "--uid",
-            "123456789",
-            "--storage-root",
-            str(ordinary(result)),
-            "--operation",
-            "inspect",
-        ]
-        inspected = subprocess.run(args, capture_output=True)
-        assert inspected.returncode == 0
-        assert b"CURRENT_RESULT=" in inspected.stdout and b"123456789" not in inspected.stdout
+        unconnected = subprocess.run(
+            [sys.executable, "-m", "hoyo_roster", "--game", "genshin", "--operation", "discover"],
+            capture_output=True,
+        )
+        assert unconnected.returncode == 1
+        assert b"CLIENT_BROWSER_REQUIRED" in unconnected.stdout
         assert (
             subprocess.run(
                 [sys.executable, "-m", "hoyo_roster", "--help"], capture_output=True
@@ -121,7 +120,7 @@ except portalocker.exceptions.LockException:
         )
     print(f"NATIVE_PLATFORM={sys.platform}")
     print(
-        "PRIVATE_PERMISSIONS=PASS\nPROCESS_LOCK=PASS\nCLIENT_SESSION_LOCK=PASS\nSAVE_RECOVER=PASS\nCLI=PASS"
+        "PRIVATE_PERMISSIONS=PASS\nPROCESS_LOCK=PASS\nCLIENT_SESSION_LOCK=PASS\nSAVE_ATOMIC=PASS\nCLI=PASS"
     )
     if os.name == "nt":
         print("WINDOWS_DIRECTORY_FSYNC=NOT_AVAILABLE\nPOWER_LOSS_ACCEPTANCE=NOT_RUN")

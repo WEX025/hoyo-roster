@@ -1,19 +1,13 @@
-// Repository workflow entrypoint. Call only from an active client browser tool.
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+// Record foreground collection windows and the worker result.
 import { writeFile, appendFile } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-import { createRosterHost } from "./client_runtime.mjs";
+import { join } from "node:path";
 import { pumpSlice } from "./client_runner.mjs";
 
-const root = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
-const execute = promisify(execFile);
 const fixedProgress = events => events.filter(event =>
-  /^(?:PAGE_GAME_BEGIN|PAGE_COLLECTION)=(?:genshin|zzz)$/.test(event) ||
-  /^GAME_STATE=(?:genshin|zzz):(?:CHECKING_IDENTITY|COLLECTING|WAITING_LOGIN|COMPLETED|VERIFIED|NO_ROLES|FAILED|CANCELLED)$/.test(event) ||
-  /^COLLECTION_MODE=(?:PARALLEL|SERIAL|SERIAL_RECOVERY)$/.test(event) ||
-  /^PAGE_SOURCE=(?:genshin|zzz):(?:identity|roster|detail)$/.test(event) ||
+  /^(?:PAGE_GAME_BEGIN|PAGE_COLLECTION)=(?:genshin|zzz|hsr)$/.test(event) ||
+  /^GAME_STATE=(?:genshin|zzz|hsr):(?:CHECKING_IDENTITY|COLLECTING|WAITING_LOGIN|COMPLETED|VERIFIED|FAILED|CANCELLED)$/.test(event) ||
+  /^COLLECTION_MODE=(?:PARALLEL|SERIAL)$/.test(event) ||
+  /^PAGE_SOURCE=(?:genshin|zzz|hsr):(?:identity|roster|detail)$/.test(event) ||
   /^PAGE_(?:PASS|DETAILS_DONE)=\d{1,5}$/.test(event) ||
   /^(?:TASK_STATUS|GAME_STATUS)=(?:PASS|FAIL)$/.test(event) ||
   /^COMMIT_STATE=(?:COMMITTED|UNCHANGED|NOT_COMMITTED)$/.test(event));
@@ -85,22 +79,4 @@ export async function recordCollection(host, task, directory, version, parallelG
     },
     async cancel() { task.cancel(); return finish(); },
   };
-}
-
-export async function startTimedCollection(browser, { python, directory, runtimeRoot, parallelGames = true }) {
-  if (typeof python !== "string" || !directory || !runtimeRoot || typeof parallelGames !== "boolean") {
-    throw new Error("INVALID_COLLECTION_OPTIONS");
-  }
-  directory = resolve(directory);
-  let version;
-  try {
-    const { stdout } = await execute(python, [join(root, "tools/verify_installation.py"),
-      "--prepare-run", directory], { cwd: root, timeout: 30000, maxBuffer: 16384 });
-    version = JSON.parse(stdout);
-    if (!version.source_worktree_clean || !version.installation_matches_source || !version.source_sha) throw new Error();
-  } catch { throw new Error("COLLECTION_PREFLIGHT_FAILED"); }
-  const host = createRosterHost(browser);
-  const task = host.startTask({ python, cwd: root, game: "all", operation: "sync",
-    parallelGames, storageRoot: join(directory, "results"), runtimeRoot: resolve(runtimeRoot) });
-  return recordCollection(host, task, directory, version, parallelGames);
 }

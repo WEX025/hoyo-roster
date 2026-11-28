@@ -5,6 +5,7 @@ import math
 import time
 from .config import Settings
 from .errors import ConfigurationError, RequestScheduleInvalid
+from .models import PAGE_GAMES
 from .storage.common import atomic_write_metadata, load_metadata
 
 
@@ -43,13 +44,13 @@ class RequestGate:
             or not math.isfinite(next_at)
         ):
             raise ConfigurationError("Request state invalid")
-        # The persisted deadline always protects older clients, a new process,
-        # and API reads. Only this live owner can use its previous page reservation.
+        # A new process or an identity recheck uses the persisted deadline.
+        # Only this live owner can use its previous page reservation.
         if (
             self.cross_game_interval_ms in (1000, 1500)
             and requested_min_interval == 2
-            and page_game in ("genshin", "zzz")
-            and self._last_page_game in ("genshin", "zzz")
+            and page_game in PAGE_GAMES
+            and self._last_page_game in PAGE_GAMES
             and page_game != self._last_page_game
             and self._own_deadline == next_at
         ):

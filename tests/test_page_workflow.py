@@ -8,6 +8,8 @@ import pytest
 from hoyo_roster import cli, platform_io as io
 from hoyo_roster.errors import SourceDataInvalid
 from hoyo_roster.games.genshin.page import normalize as normalize_genshin, PAGE as GENSHIN_PAGE
+from hoyo_roster.games.hsr.page import normalize as normalize_hsr, PAGE as HSR_PAGE
+from hoyo_roster.models import PAGE_GAMES
 from hoyo_roster.games.zzz.page import normalize as normalize_zzz, PAGE as ZZZ_PAGE
 from hoyo_roster.page_snapshot import PageSnapshotStore, identity, roster
 from hoyo_roster.user_workspace import direct_configuration
@@ -37,23 +39,50 @@ def gs_detail(name="Alpha", level="90"):
     }
 
 
+def hsr_detail(name="Alpha", level=80):
+    return {
+        "name": name,
+        "display_name": name,
+        "level": level,
+        "path": "毁灭",
+        "rarity": 5,
+        "traces": [
+            {"name": kind, "level": level, "bonus": 0}
+            for kind, level in zip(("普攻", "战技", "终结技", "天赋"), (1, 7, 8, 10))
+        ],
+        "equipment": {
+            "light_cone": {"name": "Synthetic cone", "level": 40, "rarity": 4},
+            "relics": [
+                {"name": "Synthetic relic", "level": 12, "rarity": 5, "set": "Synthetic set"},
+                *[None] * 5,
+            ],
+            "panel": {
+                "速度": {"value": "155", "rank_bonuses": []},
+                "暴击率": {"value": "44.8%", "rank_bonuses": [{"value": "12.0%", "rank": 1}]},
+            },
+        },
+    }
+
+
 class PagePort(FakePort):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.page_drift = False
         self.page_origin = None
         self.unsupported = False
+        self.combined_rounds = False
+        self.partial_detail_game = None
 
     async def exchange(self, message):
         method, params = message["method"], message["params"]
-        if method not in {"session.attach", "source.check", "source.read"}:
+        if method not in {"session.attach", "source.read"}:
             return await super().exchange(message)
         self.calls.append(message)
         error = None
         if method == "session.attach":
-            result = {"browser": "client-built-in", "source_reader": True, "page_reader": True}
-        elif method == "source.check":
-            result = {"available": [s for s in params["sources"] if s.startswith("page:")]}
+            result = {"browser": "client-built-in", "source_reader": self.source_reader}
+            if self.combined_rounds:
+                result["page_round_reader"] = True
         else:
             game, source = params["game"], params["source"]
             error = self.source_error(game, source)
@@ -65,13 +94,27 @@ class PagePort(FakePort):
                 if operation == "identity":
                     value = {"uid": self.uid, "nickname": "Synthetic", "region": "Synthetic region"}
                     surface = "role-selector"
-                elif operation == "roster":
-                    value = {"rows": [{"name": "Alpha", "level": "Lv.90"}]}
+                elif operation in {"roster", "round"}:
+                    value = {
+                        "rows": [{"name": "Alpha", "level": "Lv.80" if game == "hsr" else "Lv.90"}]
+                    }
+                    if game == self.partial_detail_game:
+                        value["rows"].append({"name": "Beta", "level": value["rows"][0]["level"]})
                     if self.unsupported:
                         value["rows"].append({"name": "奇偶·女性", "level": "Lv.90"})
                     if self.page_drift and count == 2:
                         value["rows"][0]["level"] = "Lv.89"
                     surface = "owned-selector"
+                    if operation == "round":
+                        value = {
+                            "profile": {
+                                "uid": self.uid,
+                                "nickname": "Synthetic",
+                                "region": "Synthetic region",
+                            },
+                            "roster": value,
+                        }
+                        surface = "round-profile-and-owned-roster"
                 else:
                     value = {
                         "details": [gs_detail()]
@@ -91,6 +134,14 @@ class PagePort(FakePort):
                         if game == "genshin"
                         else "current-agent-sections"
                     )
+                    if game == "hsr" or game == self.partial_detail_game:
+                        first, *pending = params["params"]["names"]
+                        detail = hsr_detail if game == "hsr" else gs_detail
+                        value = {"details": [detail(first)]}
+                        if game == self.partial_detail_game and pending:
+                            value["pending"] = pending
+                    if game == "hsr":
+                        surface = "current-cultivation"
                     if self.unsupported and game == "genshin":
                         value["details"] = [
                             {
@@ -108,7 +159,7 @@ class PagePort(FakePort):
                     or {
                         "kind": "official-page",
                         "game": game,
-                        "url": GENSHIN_PAGE if game == "genshin" else ZZZ_PAGE,
+                        "url": {"genshin": GENSHIN_PAGE, "zzz": ZZZ_PAGE, "hsr": HSR_PAGE}[game],
                     },
                     "evidence": {"surface": surface, "generation": self.generation},
                 }
@@ -135,12 +186,12 @@ def snapshots(tmp_path):
     return sorted(io.filesystem_path(tmp_path / "results").rglob("snapshot.json"))
 
 
-def test_page_default_shares_session_login_and_saves_two_partial_snapshots(tmp_path, capsys):
+def test_page_default_shares_session_login_and_saves_three_partial_snapshots(tmp_path, capsys):
     port = PagePort(authenticated=False)
     assert cli.main(arguments(tmp_path), client=port.client()) == 0
     assert sum(c["method"] == "login.confirm" for c in port.calls) == 1
     assert {c["session"] for c in port.calls[1:]} == {port.ref}
-    assert len(snapshots(tmp_path)) == 2
+    assert len(snapshots(tmp_path)) == 3
     for file in snapshots(tmp_path):
         value = json.loads(file.read_text())
         assert value["state"] == "partial"
@@ -150,9 +201,9 @@ def test_page_default_shares_session_login_and_saves_two_partial_snapshots(tmp_p
     assert not (tmp_path / "results" / "game-results-v3").exists()
     output = capsys.readouterr().out
     assert UID_A not in output and "Synthetic" not in output
-    assert output.count("COLLECTION_STATUS=PARTIAL") == 2
+    assert output.count("COLLECTION_STATUS=PARTIAL") == 3
     assert "TASK_STATUS=PASS" in output
-    for game in ("genshin", "zzz"):
+    for game in PAGE_GAMES:
         assert port.counts[(game, "page:roster")] == 2
 
 
@@ -163,7 +214,60 @@ def test_second_game_auth_recovery_preserves_completed_first_game(tmp_path):
     assert sum(c["method"] == "login.confirm" for c in port.calls) == 1
     assert port.counts[("genshin", "page:roster")] == 2
     assert port.counts[("zzz", "page:roster")] == 2
-    assert len(snapshots(tmp_path)) == 2
+    assert len(snapshots(tmp_path)) == 3
+
+
+def test_combined_rounds_keep_both_roster_reads_and_the_final_identity(tmp_path):
+    port = PagePort()
+    port.combined_rounds = True
+    assert cli.main(arguments(tmp_path), client=port.client()) == 0
+    assert len(snapshots(tmp_path)) == 3
+    for game in PAGE_GAMES:
+        source = [
+            call["params"]
+            for call in port.calls
+            if call["method"] == "source.read" and call["params"]["game"] == game
+        ]
+        if game == "hsr":
+            assert [call["source"] for call in source] == [
+                "page:round",
+                "page:detail",
+                "page:round",
+                "page:detail",
+                "page:identity",
+            ]
+            assert source[0]["params"] == {}
+            assert source[2]["params"] == {"uid": UID_A, "region": "Synthetic region"}
+        else:
+            assert [call["source"] for call in source] == [
+                "page:identity",
+                "page:roster",
+                "page:detail",
+                "page:identity",
+                "page:roster",
+                "page:detail",
+                "page:identity",
+            ]
+
+
+@pytest.mark.parametrize("game", ["genshin", "hsr"])
+def test_page_source_continues_only_the_unobserved_names_in_each_round(tmp_path, game):
+    port = PagePort()
+    port.combined_rounds = True
+    port.partial_detail_game = game
+    assert cli.main(arguments(tmp_path), client=port.client()) == 0
+    batches = [
+        call["params"]["params"]["names"]
+        for call in port.calls
+        if call["method"] == "source.read"
+        and call["params"]["game"] == game
+        and call["params"]["source"] == "page:detail"
+    ]
+    assert batches == [["Alpha", "Beta"], ["Beta"]] * 2
+    result = next(
+        value for p in snapshots(tmp_path) if (value := json.loads(p.read_text()))["game"] == game
+    )
+    assert [detail["name"] for detail in result["details"]] == ["Alpha", "Beta"]
 
 
 def test_page_recovery_rejects_account_change_after_first_game(tmp_path):
@@ -358,7 +462,7 @@ def test_page_local_recovery_restarts_only_its_uncommitted_passes(tmp_path):
     assert port.counts[("genshin", "page:roster")] == 3
     assert port.counts[("zzz", "page:roster")] == 2
     assert sum(c["method"] == "login.confirm" for c in port.calls) == 0
-    assert len(snapshots(tmp_path)) == 2
+    assert len(snapshots(tmp_path)) == 3
 
 
 def test_local_probe_rejects_changed_identity_before_restarting(tmp_path, capsys):
@@ -455,7 +559,7 @@ def test_one_game_storage_failure_continues_next_game(tmp_path, monkeypatch, cap
 
     monkeypatch.setattr(PageSnapshotStore, "save", fail_genshin)
     assert cli.main(arguments(tmp_path), client=PagePort().client()) == 1
-    assert [json.loads(p.read_text())["game"] for p in snapshots(tmp_path)] == ["zzz"]
+    assert [json.loads(p.read_text())["game"] for p in snapshots(tmp_path)] == ["hsr", "zzz"]
     output = capsys.readouterr().out
     assert "PAGE_SAVE_FAILED" in output and "GAME=zzz\nGAME_STATUS=PASS" in output
 
@@ -497,5 +601,21 @@ def test_preview_is_withdrawn_on_second_pass_detail_drift(tmp_path):
     args._character_event = lambda game, state, rows: events.append((game, state, rows))
     assert asyncio.run(cli.run(args, client=DetailDrift().client())) == 1
     assert [state for game, state, _ in events if game == "zzz"] == ["PREVIEW", "RESET"]
-    assert [state for game, state, _ in events if game == "genshin"] == ["PREVIEW", "MATCHED"]
-    assert len(snapshots(tmp_path)) == 1
+    for healthy_game in ("genshin", "hsr"):
+        assert [state for game, state, _ in events if game == healthy_game] == [
+            "PREVIEW",
+            "MATCHED",
+        ]
+    assert len(snapshots(tmp_path)) == 2
+
+
+def test_hsr_keeps_path_specific_names_and_explicit_trace_bonuses():
+    raw = hsr_detail("开拓者（记忆）")
+    raw["display_name"], raw["path"] = "开拓者", "记忆"
+    raw["traces"].extend(
+        [{"name": "忆灵技", "level": 8, "bonus": 2}, {"name": None, "level": 1, "bonus": 0}]
+    )
+    raw["equipment"]["light_cone"] = None
+    assert normalize_hsr(raw) == raw
+    with pytest.raises(SourceDataInvalid):
+        normalize_hsr({**raw, "name": "开拓者（毁灭）"})

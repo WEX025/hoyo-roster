@@ -10,7 +10,9 @@ import sys
 from .collection_environment import prepare, inventory
 from .collection_state import RunStore, TERMINAL, utc
 from .errors import WorkspaceError
+from .games import page_normalizers
 from .progress import GameProgress
+from .models import PAGE_GAMES
 from .paths import default_private_root, verified_repository, project_repository
 from .storage.common import load_metadata
 from .user_workspace import private_directory
@@ -20,7 +22,7 @@ def game_states(value):
     """Latest observed states; only checkpoints prove data survived a stopped worker."""
     attempt = value["attempts"][-1] if value["attempts"] else {}
     states = {}
-    for game in ("genshin", "zzz"):
+    for game in PAGE_GAMES:
         state = attempt.get("game_states", {}).get(game, "PENDING")
         saved = value["completed"].get(game)
         if (
@@ -39,19 +41,18 @@ def game_states(value):
 
 
 def record_game_states(attempt, states):
-    if states is None:  # Older workers did not report per-game states.
+    if states is None:  # Login replies and cancellation before worker startup can omit states.
         return
     allowed = GameProgress.unfinished | {
         "COMPLETED",
         "VERIFIED",
-        "NO_ROLES",
         "FAILED",
         "CANCELLED",
         "INTERRUPTED",
     }
     if (
         not isinstance(states, dict)
-        or set(states) != {"genshin", "zzz"}
+        or set(states) != set(PAGE_GAMES)
         or any(not isinstance(state, str) or state not in allowed for state in states.values())
     ):
         raise WorkspaceError("WORKFLOW_STATE_INVALID")
@@ -119,6 +120,14 @@ def config_options(options):
     absolute = (
         lambda key: str(Path(options[key]).expanduser().absolute()) if options.get(key) else None
     )
+    baseline = None
+    if options.get("baseline") is not None:
+        from .collection_report import read_baseline
+
+        path = options["baseline"]
+        if not isinstance(path, str) or not path.strip() or "\0" in path:
+            raise WorkspaceError("WORKFLOW_BASELINE_INVALID")
+        baseline = read_baseline(path, normalizers=page_normalizers())
     return {
         "package_directory": str(package),
         "repository": str(repository) if repository else None,
@@ -129,7 +138,7 @@ def config_options(options):
         "update": options.get("update", False),
         "repair_installation": options.get("repairInstallation", True),
         "installation_artifact": absolute("installationArtifact"),
-        "baseline": absolute("baseline"),
+        "baseline": baseline,
     }
 
 
@@ -248,7 +257,7 @@ def dispatch(request):
             ).hexdigest()
             if current_digest != value["version"]["package_digest"]:
                 raise WorkspaceError("WORKFLOW_VERSION_CHANGED")
-            validate_completed(store)
+            validate_completed(store, normalizers=page_normalizers())
             with store.edit() as current:
                 store.owned(current, request["token"])
                 store.phase(current, "REPORTING")
@@ -257,7 +266,7 @@ def dispatch(request):
 
             if value["state"] != "REPORTING":
                 raise WorkspaceError("WORKFLOW_TRANSITION_INVALID")
-            make_report(store)
+            make_report(store, normalizers=page_normalizers())
             with store.edit() as current:
                 store.owned(current, request["token"])
                 store.phase(current, "SUCCEEDED")

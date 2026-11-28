@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass, field
 
+PAGE_GAMES = ("genshin", "zzz", "hsr")
+
 
 @dataclass(frozen=True, slots=True, repr=False)
 class OwnedRole:

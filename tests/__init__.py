@@ -1,11 +1,6 @@
-"""Explicit composition for synthetic stores."""
+"""Native helpers for synthetic platform tests."""
 
-import importlib
 from hoyo_roster import platform_io as io
-
-
-def candidate_policy_for(game):
-    return importlib.import_module(f"hoyo_roster.games.{game}.candidate").candidate_policy()
 
 
 def make_shared(path, mode=0o755):

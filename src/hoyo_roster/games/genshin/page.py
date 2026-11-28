@@ -105,7 +105,8 @@ async def run(args, session, progress):
         session,
         progress=progress,
         game="genshin",
-        batch_size=4,
+        batch_size=96 if session.parallel else 8,
+        allow_pending_details=session.parallel,
         normalize=normalize,
         source=PageSource(
             session,

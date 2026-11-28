@@ -10,6 +10,7 @@ import pytest
 from hoyo_roster import cli
 from hoyo_roster.client import ClientSession, StdioPort
 from hoyo_roster.errors import ClientProtocolError
+from hoyo_roster.models import PAGE_GAMES
 from tests.test_page_workflow import PagePort, arguments, snapshots
 
 
@@ -70,7 +71,7 @@ class ConcurrentPort(PagePort):
 
 
 @pytest.mark.parametrize(
-    "flags, peak", [((), 2), (("--parallel-games",), 2), (("--no-parallel-games",), 1)]
+    "flags, peak", [((), 3), (("--parallel-games",), 3), (("--no-parallel-games",), 1)]
 )
 def test_default_parallel_and_explicit_serial_save_two_complete_passes(
     tmp_path, capsys, flags, peak
@@ -78,8 +79,8 @@ def test_default_parallel_and_explicit_serial_save_two_complete_passes(
     port = ConcurrentPort()
     assert cli.main(arguments(tmp_path, *flags), client=port.client()) == 0
     assert port.peak == peak
-    assert len(snapshots(tmp_path)) == 2
-    for game in ["genshin", "zzz"]:
+    assert len(snapshots(tmp_path)) == 3
+    for game in PAGE_GAMES:
         assert port.counts[game, "page:roster"] == 2
         assert port.counts[game, "page:detail"] == 2
     assert "TASK_STATUS=PASS" in capsys.readouterr().out
@@ -95,10 +96,12 @@ def test_parallel_recovery_quiesces_peers_and_rechecks_pinned_identities(tmp_pat
     if changed:
         assert not snapshots(tmp_path)
     else:
-        assert len(snapshots(tmp_path)) == 2
+        assert len(snapshots(tmp_path)) == 3
         output = capsys.readouterr().out.splitlines()
-        assert "COLLECTION_MODE=SERIAL_RECOVERY" not in output
-        for game in ("genshin", "zzz"):
+        assert [line for line in output if line.startswith("COLLECTION_MODE=")] == [
+            "COLLECTION_MODE=PARALLEL"
+        ]
+        for game in PAGE_GAMES:
             states = [
                 line.split(":")[1] for line in output if line.startswith(f"GAME_STATE={game}:")
             ]
@@ -110,7 +113,7 @@ def test_parallel_recovery_quiesces_peers_and_rechecks_pinned_identities(tmp_pat
                 "COLLECTING",
                 "COMPLETED",
             ]
-        # Both interrupted, uncommitted game observations are read again.
+        # Interrupted, uncommitted game observations are read again.
         assert port.counts["genshin", "page:roster"] >= 2
         assert port.counts["zzz", "page:roster"] >= 3
 
@@ -151,7 +154,7 @@ def test_local_recheck_leaves_active_peer_running(tmp_path):
     port = LocalExpiry()
     port.fail_at["zzz", "page:detail", 1] = "AUTHENTICATION_REQUIRED"
     assert cli.main(arguments(tmp_path), client=port.client()) == 0
-    assert port.peer_finished and len(snapshots(tmp_path)) == 2
+    assert port.peer_finished and len(snapshots(tmp_path)) == 3
     assert port.counts["genshin", "page:roster"] == 2
     assert port.counts["zzz", "page:roster"] == 3
     assert not any(c["method"].startswith("login.") for c in port.calls)
@@ -162,18 +165,17 @@ def test_healthy_identity_with_persistent_denial_only_fails_that_game(tmp_path):
     for n in (1, 2):
         port.fail_at["zzz", "page:detail", n] = "AUTHENTICATION_REQUIRED"
     assert cli.main(arguments(tmp_path), client=port.client()) == 1
-    assert len(snapshots(tmp_path)) == 1
+    assert {p.parent.parent.name for p in snapshots(tmp_path)} == {"genshin", "hsr"}
     assert port.counts["genshin", "page:detail"] == 2
     assert port.counts["zzz", "page:detail"] == 2
     assert not any(c["method"].startswith("login.") for c in port.calls)
 
 
-def test_initial_login_precedes_both_double_passes_and_preserves_parallelism(tmp_path, capsys):
+def test_initial_login_precedes_three_double_passes_and_preserves_parallelism(tmp_path, capsys):
     port = ConcurrentPort(authenticated=False)
     assert cli.main(arguments(tmp_path), client=port.client()) == 0
     output = capsys.readouterr().out
     assert output.count("COLLECTION_MODE=PARALLEL") == 1
-    assert "SERIAL_RECOVERY" not in output
     assert sum(c["method"] == "login.confirm" for c in port.calls) == 1
     confirm = next(i for i, c in enumerate(port.calls) if c["method"] == "login.confirm")
     reads = [c["params"] for c in port.calls if c["method"] == "source.read"]
@@ -181,11 +183,11 @@ def test_initial_login_precedes_both_double_passes_and_preserves_parallelism(tmp
         c["params"].get("source", "page:identity") == "page:identity" for c in port.calls[:confirm]
     )
     after = [c["params"] for c in port.calls[confirm:] if c["method"] == "source.read"]
-    for game in ("genshin", "zzz"):
+    for game in PAGE_GAMES:
         sources = [c["source"] for c in after if c["game"] == game]
         assert sources[0] == "page:identity"
         assert sources.count("page:roster") == 2
-    assert sum(c["source"] == "page:roster" for c in reads) == 4
+    assert sum(c["source"] == "page:roster" for c in reads) == 2 * len(PAGE_GAMES)
 
 
 def test_repeated_startup_auth_failure_stops_unverified_game(tmp_path):
@@ -205,7 +207,9 @@ def test_startup_login_requires_fresh_identity_before_that_game_collects(tmp_pat
     assert port.counts["zzz", "page:roster"] == 0
 
 
-@pytest.mark.parametrize(("slow", "fast"), [("genshin", "zzz"), ("zzz", "genshin")])
+@pytest.mark.parametrize(
+    ("slow", "fast"), [("genshin", "hsr"), ("hsr", "genshin"), ("zzz", "genshin")]
+)
 def test_fast_game_commits_before_peer_finishes_first_identity(tmp_path, slow, fast, capsys):
     class DelayedIdentity(ConcurrentPort):
         async def exchange(self, message):
@@ -216,9 +220,8 @@ def test_fast_game_commits_before_peer_finishes_first_identity(tmp_path, slow, f
                 and not self.counts[slow, "page:identity"]
             ):
                 async with asyncio.timeout(2):
-                    while not snapshots(tmp_path):
+                    while fast not in {p.parent.parent.name for p in snapshots(tmp_path)}:
                         await asyncio.sleep(0.001)
-                assert json.loads(snapshots(tmp_path)[0].read_text())["game"] == fast
                 assert self.counts[fast, "page:roster"] == self.counts[fast, "page:detail"] == 2
             return await super().exchange(message)
 
@@ -251,12 +254,11 @@ def test_relogin_restores_independent_scheduling_for_unfinished_games(tmp_path, 
                 and params.get("game") == "zzz"
                 and params.get("source") == "page:identity"
                 and not params.get("recheck")
-                and not snapshots(tmp_path)
+                and "genshin" not in {p.parent.parent.name for p in snapshots(tmp_path)}
             ):
                 async with asyncio.timeout(2):
-                    while not snapshots(tmp_path):
+                    while "genshin" not in {p.parent.parent.name for p in snapshots(tmp_path)}:
                         await asyncio.sleep(0.001)
-                assert json.loads(snapshots(tmp_path)[0].read_text())["game"] == "genshin"
             return await super().exchange(message)
 
     port = DelayedRestart()
@@ -268,7 +270,7 @@ def test_relogin_restores_independent_scheduling_for_unfinished_games(tmp_path, 
         "GAME_STATE=zzz:COLLECTING"
     )
     assert sum(c["method"] == "login.confirm" for c in port.calls) == 1
-    assert len(snapshots(tmp_path)) == 2
+    assert len(snapshots(tmp_path)) == 3
 
 
 def test_game_local_startup_failure_leaves_healthy_peer_running(tmp_path, capsys):
@@ -276,7 +278,7 @@ def test_game_local_startup_failure_leaves_healthy_peer_running(tmp_path, capsys
     port.fail_at["zzz", "page:identity", 1] = "SOURCE_DATA_INVALID"
     assert cli.main(arguments(tmp_path), client=port.client()) == 1
     assert port.counts["genshin", "page:roster"] == 2
-    assert len(snapshots(tmp_path)) == 1
+    assert {p.parent.parent.name for p in snapshots(tmp_path)} == {"genshin", "hsr"}
     events = capsys.readouterr().out.splitlines()
     assert "GAME_STATE=zzz:FAILED" in events
     assert "GAME_STATE=zzz:COLLECTING" not in events
@@ -292,7 +294,7 @@ def test_completed_game_is_preserved_when_peer_needs_recovery(tmp_path):
                 and message["params"]["source"] == "page:roster"
                 and not self.counts["zzz", "page:roster"]
             ):
-                while not snapshots(tmp_path):
+                while "genshin" not in {p.parent.parent.name for p in snapshots(tmp_path)}:
                     await asyncio.sleep(0.001)
             return await super().exchange(message)
 
@@ -300,7 +302,7 @@ def test_completed_game_is_preserved_when_peer_needs_recovery(tmp_path):
     port.expire_at.add(("zzz", "page:roster", 1))
     assert cli.main(arguments(tmp_path, "--parallel-games"), client=port.client()) == 0
     assert port.counts["genshin", "page:roster"] == 2
-    assert len(snapshots(tmp_path)) == 2
+    assert len(snapshots(tmp_path)) == 3
 
 
 @pytest.mark.parametrize("bad_id", [False, True])

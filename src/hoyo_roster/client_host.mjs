@@ -2,13 +2,14 @@
 import { randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 import { isAbsolute } from "node:path";
+import { pageBatchLimits, pageRoundSource, pageSourceNames } from "./client_page.mjs";
 
+const PAGE_GAMES = ["genshin", "zzz", "hsr"];
 const LOGIN_URL = "https://act.mihoyo.com/ys/event/calculator/index.html#/character";
 const SOURCES = Object.freeze({
-  genshin: new Set(["binding", "cultivation-avatar-list", "page:identity", "page:roster", "page:detail"]),
-  zzz: new Set(["binding", "record:avatar/basic", "record:avatar/info", "record:buddy/info",
-    "cultivate:user/avatar_basic_list", "cultivate:user/batch_avatar_detail_v2", "cultivate:badge-login",
-    "page:identity", "page:roster", "page:detail"]),
+  genshin: new Set(pageSourceNames),
+  hsr: new Set([...pageSourceNames, pageRoundSource]),
+  zzz: new Set(pageSourceNames),
 });
 // Share the lease across version-addressed runtime imports in the same client.
 const BROWSER_TASKS = globalThis[Symbol.for("hoyo-roster.browser-tasks")] ??= new WeakSet();
@@ -26,21 +27,19 @@ function failure(code) {
   return error;
 }
 
-export function createClientHost(browser, { readSource = null, sourceNames = null, pageReader = false,
-  checkSources = null, prepareService = null, serviceSources = {} } = {}) {
+export function createClientHost(browser, { readSource = null, sourceNames = null, pageRoundReader = false,
+  checkSources = null } = {}) {
   if (![browser?.tabs?.list, browser?.tabs?.get, browser?.tabs?.new].every(v => typeof v === "function")) {
     throw failure("CLIENT_BROWSER_REQUIRED");
   }
   if (readSource !== null && typeof readSource !== "function") {
     throw failure("SOURCE_ADAPTER_MISSING");
   }
-  if (typeof pageReader !== "boolean" || (pageReader && readSource === null)) throw failure("CLIENT_PROTOCOL_ERROR");
-  if ([checkSources, prepareService].some(fn => fn !== null && typeof fn !== "function")) {
-    throw failure("CLIENT_PROTOCOL_ERROR");
-  }
+  if (typeof pageRoundReader !== "boolean" || (pageRoundReader && readSource === null)) throw failure("CLIENT_PROTOCOL_ERROR");
+  if (checkSources !== null && typeof checkSources !== "function") throw failure("CLIENT_PROTOCOL_ERROR");
   // Copy capability declarations so a later caller mutation cannot widen access.
   const supported = Object.fromEntries(Object.entries(SOURCES).map(([game, names]) => [game, new Set(
-    readSource === null ? [] : sourceNames === null ? names : [],
+    readSource === null ? [] : sourceNames === null ? [...names].filter(name => pageRoundReader || name !== pageRoundSource) : [],
   )]));
   if (sourceNames !== null) {
     if (readSource === null || typeof sourceNames !== "object" || Array.isArray(sourceNames)) {
@@ -48,22 +47,8 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
     }
     for (const [game, names] of Object.entries(sourceNames)) {
       if (!Object.hasOwn(SOURCES, game) || !Array.isArray(names) || new Set(names).size !== names.length ||
-          names.some(name => !SOURCES[game].has(name))) throw failure("CLIENT_PROTOCOL_ERROR");
+          names.some(name => !SOURCES[game].has(name) || (name === pageRoundSource && !pageRoundReader))) throw failure("CLIENT_PROTOCOL_ERROR");
       supported[game] = new Set(names);
-    }
-  }
-  if (!serviceSources || typeof serviceSources !== "object" || Array.isArray(serviceSources)) {
-    throw failure("CLIENT_PROTOCOL_ERROR");
-  }
-  const services = new Map(), serviceOnly = new Set();
-  for (const [game, declarations] of Object.entries(serviceSources)) {
-    if (!Object.hasOwn(SOURCES,game) || !declarations || typeof declarations !== "object" || Array.isArray(declarations)) {
-      throw failure("CLIENT_PROTOCOL_ERROR");
-    }
-    for (const [service, source] of Object.entries(declarations)) {
-      if (!/^[a-z][a-z0-9-]*$/.test(service) || !supported[game].has(source)) throw failure("CLIENT_PROTOCOL_ERROR");
-      services.set(game+"\0"+service,source);
-      serviceOnly.add(game+"\0"+source);
     }
   }
   const session = randomBytes(16).toString("hex");
@@ -76,6 +61,7 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
   let sequence = 0;
   let active = 0;
   let concurrentGames = false;
+  let laneLimit = 1;
   const activeGames = new Set();
   let exclusive = false;
   let started = false;
@@ -140,10 +126,10 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
       if (attached || Object.keys(params).length) throw failure("CLIENT_PROTOCOL_ERROR");
       attached = true;
       return { browser: "client-built-in", source_reader: readSource !== null,
-        ...(pageReader ? { page_reader: true } : {}) };
+        ...(pageRoundReader ? { page_round_reader: true } : {}) };
     }
     if (!attached) throw failure("CLIENT_PROTOCOL_ERROR");
-    if (["service.prepare", "source.read"].includes(method) && Object.hasOwn(params, "generation")) {
+    if (method === "source.read" && Object.hasOwn(params, "generation")) {
       if (!Number.isSafeInteger(params.generation) || params.generation < 0 || params.generation > generation) {
         throw failure("CLIENT_PROTOCOL_ERROR");
       }
@@ -164,20 +150,7 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
         if (!Array.isArray(available) || new Set(available).size !== available.length ||
             available.some(name => !supported[params.game].has(name))) throw failure("CLIENT_PROTOCOL_ERROR");
       }
-      return { available: params.sources.filter(name => available.includes(name) &&
-        (!serviceOnly.has(params.game+"\0"+name) || prepareService !== null)) };
-    }
-    if (method === "service.prepare") {
-      const source = services.get(params.game+"\0"+params.service);
-      if (!source ||
-          Object.keys(params).filter(key => key !== "generation").sort().join(",") !== "game,params,service") throw failure("CLIENT_PROTOCOL_ERROR");
-      if (prepareService === null) throw failure("SOURCE_ADAPTER_MISSING");
-      if (!supported[params.game].has(source)) throw failure("CLIENT_SOURCE_UNAVAILABLE");
-      const result = await invoke(() => prepareService({ browser, signal: lifetime.signal,
-        game: params.game, service: params.service, params: params.params, generation }));
-      if (!result || result.ready !== true || !Object.hasOwn(result,"origin") ||
-          Object.keys(result).sort().join(",") !== "origin,ready") throw failure("CLIENT_PROTOCOL_ERROR");
-      return result;
+      return { available: params.sources.filter(name => available.includes(name)) };
     }
     if (method === "login.open") {
       if (params.url !== LOGIN_URL || Object.keys(params).length !== 1 || loginPage) {
@@ -215,23 +188,24 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
       });
     }
     if (method === "source.read") {
-      if (!Object.hasOwn(SOURCES, params.game) || !SOURCES[params.game].has(params.source)) {
+      if (!Object.hasOwn(SOURCES, params.game) || !SOURCES[params.game].has(params.source) ||
+          !params.params || typeof params.params !== "object" || Array.isArray(params.params) ||
+          Object.keys(params).some(key => !["game", "source", "params", "generation", "recheck"].includes(key))) {
         throw failure("CLIENT_PROTOCOL_ERROR");
       }
-      if (serviceOnly.has(params.game+"\0"+params.source)) throw failure("CLIENT_PROTOCOL_ERROR");
       if (readSource === null) throw failure("SOURCE_ADAPTER_MISSING");
       if (!supported[params.game].has(params.source)) throw failure("CLIENT_SOURCE_UNAVAILABLE");
-      const pageSource = pageReader && params.source.startsWith("page:");
       const recheck = Object.hasOwn(params, "recheck");
-      if (recheck && (!pageSource || params.source !== "page:identity" || params.recheck !== true ||
+      if (recheck && (params.source !== "page:identity" || params.recheck !== true ||
           params.generation !== generation)) throw failure("CLIENT_PROTOCOL_ERROR");
-      const sharedPage = concurrentGames && pageSource;
+      const sharedPage = concurrentGames;
       const signal = sharedPage ? AbortSignal.any([lifetime.signal, pageReads.signal]) : lifetime.signal;
       signal.throwIfAborted();
       let result;
       try {
         result = await invoke(() => readSource({ browser, signal, lifetimeSignal: lifetime.signal,
-          game: params.game, source: params.source, params: params.params, body: params.body, generation, recheck }));
+          game: params.game, source: params.source, params: params.params, generation, recheck,
+          parallelPages: sharedPage }));
         signal.throwIfAborted();
       } catch (error) {
         if (sharedPage && recheck && error.code === "AUTHENTICATION_REQUIRED") pageReads.abort(error);
@@ -248,7 +222,7 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
 
   const host = {
     async exchange(message) {
-      const lane = concurrentGames && ["source.read", "source.check", "service.prepare"].includes(message?.method)
+      const lane = concurrentGames && ["source.read", "source.check"].includes(message?.method)
         ? message?.params?.game : null;
       const valid = message && message.version === 1 && Number.isSafeInteger(message.id) &&
         message.id === sequence + 1 && typeof message.method === "string" &&
@@ -256,7 +230,7 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
         Object.keys(message).sort().join(",") === "id,method,params,session,version" &&
         (message.method === "session.attach" ? message.session === null : message.session === session);
       if (!valid || lifetime.signal.aborted || (active &&
-          (!lane || exclusive || activeGames.has(lane) || active >= 2))) {
+          (!lane || exclusive || activeGames.has(lane) || active >= laneLimit))) {
         return { version: 1, id: message?.id ?? 0, session, result: null, error: "CLIENT_PROTOCOL_ERROR" };
       }
       active++;
@@ -314,7 +288,7 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
         ({ python, cwd, game = "all", operation = "sync" } = options);
         const validString = v => typeof v === "string" && v.length > 0 && !v.includes("\0");
         if (!validString(python) || !validString(cwd) || !isAbsolute(cwd) ||
-            !["all", "genshin", "zzz", "hsr"].includes(game) || !["sync", "discover", "login"].includes(operation)) {
+            !["all", ...PAGE_GAMES].includes(game) || !["sync", "discover", "login"].includes(operation)) {
           throw failure("CLIENT_PROTOCOL_ERROR");
         }
         if (options.onCharacters !== undefined && (typeof options.onCharacters !== "function" || operation !== "sync")) throw failure("CLIENT_PROTOCOL_ERROR");
@@ -323,7 +297,7 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
         if (options.collectionRun !== undefined && (game !== "all" || operation !== "sync" || options.uid !== undefined)) throw failure("CLIENT_PROTOCOL_ERROR");
         if (options.parallelGames !== undefined && typeof options.parallelGames !== "boolean") throw failure("CLIENT_PROTOCOL_ERROR");
         concurrentGames = options.parallelGames !== false && game === "all" && operation !== "login";
-        const staggerPages = concurrentGames && pageReader && operation === "sync";
+        const staggerPages = concurrentGames && operation === "sync";
         crossGameIntervalMs = options.crossGameIntervalMs;
         if (crossGameIntervalMs === undefined) crossGameIntervalMs = staggerPages ? 1000 : 2000;
         if (![1000, 1500, 2000].includes(crossGameIntervalMs) ||
@@ -350,7 +324,8 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
       }
       started = true;
       const events = [];
-      const games = operation === "login" || game === "hsr" ? [] : game === "all" ? ["genshin", "zzz"] : [game];
+      const games = operation === "login" ? [] : game === "all" ? PAGE_GAMES : [game];
+      laneLimit = concurrentGames ? games.length : 1;
       const gameStates = Object.fromEntries(games.map(g => [g, "PENDING"]));
       let observer = options.onCharacters;
       const provisional = new Set();
@@ -413,12 +388,12 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
               !Object.hasOwn(gameStates, message.game) ||
               gameStates[message.game] !== "COLLECTING" || !["PREVIEW", "MATCHED", "RESET"].includes(message.state) ||
               !Array.isArray(message.records) || (message.state === "RESET" ? message.records.length !== 0 :
-                message.records.length < 1 || message.records.length > (message.game === "zzz" ? 1 : 4))) {
+                message.records.length < 1 || message.records.length > pageBatchLimits[message.game])) {
             stop("CLIENT_PROTOCOL_ERROR"); return;
           }
           notifyCharacters(message.game, message.state, message.records);
         } else if (message?.event === "report" && Object.keys(message).sort().join(",") === "event,line" && typeof message.line === "string") {
-          const state = /^GAME_STATE=(genshin|zzz):(CHECKING_IDENTITY|COLLECTING|WAITING_LOGIN|COMPLETED|VERIFIED|NO_ROLES|FAILED|CANCELLED)$/.exec(message.line);
+          const state = /^GAME_STATE=(genshin|zzz|hsr):(CHECKING_IDENTITY|COLLECTING|WAITING_LOGIN|COMPLETED|VERIFIED|FAILED|CANCELLED)$/.exec(message.line);
           if (state && Object.hasOwn(gameStates, state[1])) {
             gameStates[state[1]] = state[2];
             if (state[2] !== "COLLECTING") notifyCharacters(state[1], state[2] === "COMPLETED" ? "COMMITTED" : "RESET");
@@ -430,7 +405,7 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
           streamEnded = true;
           child.stdin.end();
         } else {
-          if (message?.event || requests.length + active >= (concurrentGames ? 2 : 1)) { stop("CLIENT_PROTOCOL_ERROR"); return; }
+          if (message?.event || requests.length + active >= laneLimit) { stop("CLIENT_PROTOCOL_ERROR"); return; }
           requests.push({ message, queued: performance.now() });
           wakeQueue();
         }
@@ -502,13 +477,13 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
               if (launchBudgetMs && performance.now() >= deadline) break;
               if (handled >= maxRequests || (onProgress && performance.now() >= nextProgress)) {
                 if (!onProgress) break;
-                // Both readers still belong to this awaited foreground call.
+                // In-flight readers still belong to this awaited foreground call.
                 await onProgress(status());
                 nextProgress = performance.now() + 10000;
                 handled = 0;
                 continue;
               }
-              if (inFlight.size >= (concurrentGames ? 2 : 1)) {
+              if (inFlight.size >= laneLimit) {
                 await Promise.race([...inFlight, ready]);
                 continue;
               }
@@ -526,12 +501,12 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
               if (pending || exitCode !== null || lifetime.signal.aborted ||
                   (launchBudgetMs && performance.now() >= deadline)) break;
               const next = requests[0]?.message;
-              const throttled = concurrentGames && ["source.read", "service.prepare"].includes(next?.method);
-              const pageGame = next?.method === "source.read" && pageReader && !next.params?.recheck &&
-                ["page:identity", "page:roster", "page:detail"].includes(next.params?.source) &&
-                ["genshin", "zzz"].includes(next.params?.game) ? next.params.game : null;
+              const throttled = concurrentGames && next?.method === "source.read";
+              const pageGame = next?.method === "source.read" && !next.params?.recheck &&
+                (pageSourceNames.includes(next.params?.source) || next.params?.source === pageRoundSource) &&
+                PAGE_GAMES.includes(next.params?.game) ? next.params.game : null;
               // Two cross-game gaps are always at least 2 s. Consecutive reads
-              // of one game and both sides of any API/service read use the full 2 s.
+              // of one game or either side of an identity recheck use the full 2 s.
               const interval = lastPageGame && pageGame && lastPageGame !== pageGame ? crossGameIntervalMs : 2000;
               const nextSourceStart = lastSourceStart + interval;
               if (throttled && nextSourceStart > performance.now()) {
