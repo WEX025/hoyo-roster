@@ -12,8 +12,13 @@ import pytest
 
 from hoyo_roster import cli
 from hoyo_roster.blocking import run_blocking
-from hoyo_roster.jsonio import StrictJsonError, json_bytes, load_json
-from hoyo_roster.storage.common import tree_digest
+from hoyo_roster.jsonio import StrictJsonError, atomic_write_json, json_bytes, load_json
+from hoyo_roster.storage.candidate import (
+    CandidateEvidence,
+    CandidateScope,
+    create_candidate_workspace,
+)
+from hoyo_roster.storage.common import copy_regular_file, files_digest, tree_digest
 from hoyo_roster.user_workspace import LocalSnapshotStore, WorkspaceError, direct_configuration
 from hoyo_roster.validation import ValidationFailure, run_validator
 from tests import candidate_policy_for
@@ -71,20 +76,16 @@ def test_valid_prepare_changes_neither_generation_nor_bytes(tmp_path):
 
 
 @pytest.mark.parametrize("operation", ("sync", "login"))
-def test_hsr_paused_before_paths_browser_or_collection(tmp_path, monkeypatch, capsys, operation):
+def test_hsr_requires_browser_before_paths_or_collection(tmp_path, monkeypatch, capsys, operation):
     def forbidden(*args, **kwargs):
-        pytest.fail("paused operation reached workspace")
+        pytest.fail("browserless operation reached workspace")
 
     monkeypatch.setattr(cli, "LocalSnapshotStore", forbidden)
     assert cli.main(["--game", "hsr", "--uid", UID_A, "--operation", operation]) == 1
-    assert "ERROR_CODE=GAME_PAUSED" in capsys.readouterr().out
+    assert "ERROR_CODE=CLIENT_BROWSER_REQUIRED" in capsys.readouterr().out
 
 
 def test_hsr_decimal_offline_commit_inspect_recover(tmp_path):
-    from hoyo_roster.games.hsr.candidate import create_candidate
-    from hoyo_roster.games.hsr.model import Snapshot, SnapshotDiagnostics
-    from hoyo_roster.games.hsr.normalize import normalize_profile
-
     expected = Decimal("0.051234567890123456789")
     store = LocalSnapshotStore(
         cli.CONTRACT_ROOT,
@@ -94,30 +95,74 @@ def test_hsr_decimal_offline_commit_inspect_recover(tmp_path):
     )
     with store.locked():
         workspace = store.prepare()
-        snapshot = Snapshot(
-            normalize_profile(
-                {"uid": UID_A, "server": "prod_gf_cn", "nickname": "Synthetic", "player_level": 20}
-            ),
-            {
-                "schema_version": "honkai-star-rail-roster/v1",
-                "game": "honkai-star-rail",
-                "characters": {"1001": {"name": "Synthetic", "level": 20}},
+        profile = {
+            "schema_version": "game-profile/v1",
+            "game": "honkai-star-rail",
+            "account": {
+                "uid": UID_A,
+                "server": "prod_gf_cn",
+                "nickname": "Synthetic",
+                "player_level": 20,
             },
-            {
-                "1001": {
+            "sync": {
+                "state": "partial",
+                "source": "miyoushe-web",
+                "synced_at": "2026-01-01T00:00:00Z",
+            },
+        }
+        from hoyo_roster.games.hsr.candidate import (
+            candidate_policy,
+            cleanup_candidate,
+            inspect_candidates,
+        )
+
+        policy = candidate_policy(CandidateScope.profile(profile))
+
+        def populate(candidate):
+            game_dir = candidate.target_dir
+            (game_dir / "builds").mkdir(parents=True)
+            copy_regular_file(
+                workspace / policy.target_relative / "builds/.gitkeep",
+                game_dir / "builds/.gitkeep",
+            )
+            atomic_write_json(game_dir / "profile.json", profile)
+            atomic_write_json(
+                game_dir / "roster.json",
+                {
+                    "schema_version": "honkai-star-rail-roster/v1",
+                    "game": "honkai-star-rail",
+                    "characters": {"1001": {"name": "Synthetic", "level": 20}},
+                },
+            )
+            atomic_write_json(
+                game_dir / "builds/1001.json",
+                {
                     "schema_version": "honkai-star-rail-build/v1",
                     "game": "honkai-star-rail",
                     "panel_context": "out_of_combat",
                     "panel": {"crit_rate": expected},
-                }
-            },
-            SnapshotDiagnostics(0, 0, 0, 0, 0, 0, 0, (), (), 0),
-            {},
+                },
+            )
+
+        item = create_candidate_workspace(
+            policy,
+            workspace,
+            populate=populate,
+            validate=lambda root: run_validator(root, scope_game="honkai-star-rail"),
+            evidence=lambda candidate: CandidateEvidence(
+                tree_digest(candidate.target_dir), files_digest(workspace, policy.contract_paths)
+            ),
+            candidate_base=store.candidate_base,
         )
-        item = create_candidate(workspace, snapshot, uid=UID_A, candidate_base=store.candidate_base)
-        result = store.commit(item.game_dir)
+        result = store.commit(item.target_dir)
         assert result.state == "COMMITTED"
-        item.cleanup()
+        inspection = inspect_candidates(
+            candidate_base=store.candidate_base, uid=UID_A, region="prod_gf_cn"
+        )
+        assert len(inspection) == 1 and inspection[0].status == "VALIDATED"
+        cleanup_candidate(
+            item.root.name, candidate_base=store.candidate_base, uid=UID_A, region="prod_gf_cn"
+        )
         current = store.current()
         assert store.inspect()["current"] == "PRESENT" and store.recover() == current
         build = current / "data/honkai-star-rail/builds/1001.json"
@@ -276,8 +321,6 @@ def test_distribution_archive_positive_and_empty_controls(tmp_path, optimize, em
         "CLAUDE.md",
         ".agents/skills/local-roster/SKILL.md",
         "docs/timed-collection.md",
-        "tools/timed_collection.mjs",
-        "tools/analyze_collection.py",
         "tools/verify_installation.py",
         "data/.gitkeep",
     ]

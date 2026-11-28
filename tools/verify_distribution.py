@@ -83,8 +83,6 @@ def verify(dist: Path) -> int:
                 "CLAUDE.md",
                 ".agents/skills/local-roster/SKILL.md",
                 "docs/timed-collection.md",
-                "tools/timed_collection.mjs",
-                "tools/analyze_collection.py",
                 "tools/verify_installation.py",
                 "data/.gitkeep",
             ]:

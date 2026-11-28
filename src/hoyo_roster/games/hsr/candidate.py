@@ -1,23 +1,12 @@
-"""HSR Candidate policy over the shared workspace mechanism."""
+"""Inspect and clean up existing Star Rail API candidates using the shared policy."""
 
-from __future__ import annotations
-
-import os
-from collections.abc import Callable
-from dataclasses import dataclass
 from pathlib import Path
 
 from hoyo_roster.storage.candidate import (
     CandidateErrors,
-    CandidateEvidence,
     CandidateInspection,
     CandidatePolicy,
     CandidateScope,
-    CandidateWorkspace,
-    create_candidate_workspace,
-)
-from hoyo_roster.storage.candidate import (
-    assert_no_stale_candidates as _assert_no_stale_candidates,
 )
 from hoyo_roster.storage.candidate import (
     cleanup_candidate as _cleanup_candidate,
@@ -25,30 +14,17 @@ from hoyo_roster.storage.candidate import (
 from hoyo_roster.storage.candidate import (
     inspect_candidates as _inspect_candidates,
 )
-from hoyo_roster.storage.common import (
-    MetadataError,
-    copy_regular_file,
-    files_digest,
-)
-from hoyo_roster.storage.common import (
-    tree_digest as _shared_tree_digest,
-)
 
-from hoyo_roster.validation import (
-    ValidationFailure,
-    run_validator as validate_contract,
-    validate_game_source,
-)
 
-from .errors import (
-    CandidateCleanupError,
-    CandidateValidationError,
-    FormalRepositoryPrevalidationError,
-)
-from hoyo_roster.jsonio import atomic_write_json
-from .lifecycle import HSR_RELATIVE
-from .model import Snapshot
+class CandidateValidationError(Exception):
+    code = "CANDIDATE_VALIDATION_ERROR"
 
+
+class CandidateCleanupError(Exception):
+    code = "CANDIDATE_CLEANUP_ERROR"
+
+
+GAME = "honkai-star-rail"
 CANDIDATE_OWNER = "hsr-character-state-sync"
 SCHEMA_PATHS = (
     Path("schemas/common/definitions.schema.json"),
@@ -69,7 +45,7 @@ def candidate_policy(scope: CandidateScope | None = None) -> CandidatePolicy:
         owner=CANDIDATE_OWNER,
         scope=scope,
         candidate_base=None,
-        target_relative=HSR_RELATIVE,
+        target_relative=Path("data") / GAME,
         contract_paths=CONTRACT_PATHS,
         errors=CandidateErrors(
             validation=CandidateValidationError,
@@ -80,43 +56,6 @@ def candidate_policy(scope: CandidateScope | None = None) -> CandidatePolicy:
     )
 
 
-def tree_digest(path: Path) -> str:
-    try:
-        return _shared_tree_digest(path)
-    except MetadataError as error:
-        raise CandidateValidationError("tree was unsafe") from error
-
-
-def contract_digest(root: Path) -> str:
-    try:
-        return files_digest(root, CONTRACT_PATHS)
-    except MetadataError as error:
-        raise CandidateValidationError("candidate contract source was unsafe") from error
-
-
-def run_validator(root: Path, *, scope_game: str | None = None) -> None:
-    try:
-        validate_contract(root, scope_game=scope_game)
-    except ValidationFailure as error:
-        raise CandidateValidationError(error.code) from None
-
-
-def prevalidate_repository(repo_root: Path) -> None:
-    try:
-        required = (
-            repo_root / "data/manifest.json",
-            repo_root / "tools/validate_repository.py",
-            repo_root / HSR_RELATIVE / "profile.json",
-        )
-        if not all(path.is_file() and not path.is_symlink() for path in required):
-            raise OSError
-        validate_game_source(repo_root, "honkai-star-rail")
-    except (OSError, ValueError, CandidateValidationError) as error:
-        raise FormalRepositoryPrevalidationError(
-            "formal repository prevalidation failed"
-        ) from error
-
-
 def inspect_candidates(
     *,
     candidate_base: Path | None = None,
@@ -124,13 +63,9 @@ def inspect_candidates(
     region: str | None = None,
 ) -> tuple[CandidateInspection, ...]:
     return _inspect_candidates(
-        candidate_policy(CandidateScope.identity("honkai-star-rail", uid, region) if uid else None),
+        candidate_policy(CandidateScope.identity(GAME, uid, region) if uid else None),
         candidate_base=candidate_base,
     )
-
-
-def assert_no_stale_candidates(*, candidate_base: Path | None = None) -> None:
-    _assert_no_stale_candidates(candidate_policy(), candidate_base=candidate_base)
 
 
 def cleanup_candidate(
@@ -141,79 +76,7 @@ def cleanup_candidate(
     region: str | None = None,
 ) -> None:
     _cleanup_candidate(
-        candidate_policy(CandidateScope.identity("honkai-star-rail", uid, region) if uid else None),
+        candidate_policy(CandidateScope.identity(GAME, uid, region) if uid else None),
         run_id,
         candidate_base=candidate_base,
     )
-
-
-@dataclass(slots=True)
-class Candidate:
-    root: Path
-    base: Path
-    scope: CandidateScope
-
-    @property
-    def game_dir(self) -> Path:
-        return self.root / HSR_RELATIVE
-
-    def cleanup(self) -> None:
-        if os.path.lexists(self.root):
-            _cleanup_candidate(
-                candidate_policy(self.scope), self.root.name, candidate_base=self.base
-            )
-
-
-def create_candidate(
-    repo_root: Path,
-    snapshot: Snapshot,
-    *,
-    candidate_base: Path | None = None,
-    uid: str | None = None,
-    fault_injector: Callable[[str], None] | None = None,
-) -> Candidate:
-    scope = CandidateScope.profile(snapshot.profile)
-    if uid is not None and not CandidateScope.identity(scope.game, uid).accepts(scope):
-        raise CandidateValidationError("CANDIDATE_SCOPE_MISMATCH")
-    root = repo_root.resolve()
-    prevalidate_repository(root)
-
-    def populate(workspace: CandidateWorkspace) -> None:
-        game = workspace.target_dir
-        (game / "builds").mkdir(parents=True)
-        try:
-            copy_regular_file(
-                root / HSR_RELATIVE / "builds/.gitkeep",
-                game / "builds/.gitkeep",
-            )
-        except MetadataError as error:
-            raise CandidateValidationError("candidate Build placeholder was unsafe") from error
-        atomic_write_json(game / "profile.json", snapshot.profile)
-        atomic_write_json(game / "roster.json", snapshot.roster)
-        for character_id, build in snapshot.builds.items():
-            atomic_write_json(game / "builds" / f"{character_id}.json", build)
-
-    def validate(candidate_root: Path) -> None:
-        run_validator(candidate_root, scope_game="honkai-star-rail")
-        if snapshot.profile["sync"]["state"] != "partial":
-            raise CandidateValidationError("candidate was not partial")
-
-    def evidence(workspace: CandidateWorkspace) -> CandidateEvidence:
-        repository_contract_digest = contract_digest(root)
-        if contract_digest(workspace.root) != repository_contract_digest:
-            raise CandidateValidationError("candidate contract copy drifted")
-        return CandidateEvidence(
-            game_tree_digest=tree_digest(workspace.target_dir),
-            contract_digest=repository_contract_digest,
-        )
-
-    workspace = create_candidate_workspace(
-        candidate_policy(scope),
-        root,
-        populate=populate,
-        validate=validate,
-        evidence=evidence,
-        candidate_base=candidate_base,
-        fault_injector=fault_injector,
-    )
-    return Candidate(workspace.root, workspace.base, workspace.policy.scope)

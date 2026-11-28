@@ -216,7 +216,7 @@ test("Service receipt strips auth data and device headers are refreshed after lo
   assert.equal(fixture.headerPrimes(),2);
 });
 
-test("Bundled donor readers drive raw browser events through real worker and both saved snapshots",{timeout:120000},async()=>{
+test("API fallback saves both supported games and reports missing Star Rail DOM capability",{timeout:120000},async()=>{
   const fixture=browserNetworkFixture({authenticated:false});
   const temporary=await realpath(await mkdtemp(join(tmpdir(),"hoyo-donor-network-")));
   const host=createRosterHost(fixture.browser);
@@ -229,10 +229,12 @@ test("Bundled donor readers drive raw browser events through real worker and bot
     await host.answerLogin("completed",host.pendingQuestion().attempt);
     while(!task.status().done) await task.pump({waitMs:100,maxRequests:1});
     const result=await task.completion;
-    assert.equal(result.code,0,result.events.join("\n"));
+    assert.equal(result.code,1,result.events.join("\n"));
+    assert.equal(result.gameStates.hsr,"FAILED");
+    assert.ok(result.events.includes("ERROR_CODE=CLIENT_SOURCE_UNAVAILABLE"));
     assert.equal(result.events.filter(line=>line.startsWith("CURRENT_RESULT=")).length,2);
     assert.equal(result.events.filter(line=>line==="PROGRESS=LOGIN_COMPLETED").length,1);
-    assert.ok(result.events.includes("TASK_STATUS=PASS"));
+    assert.ok(result.events.includes("TASK_STATUS=FAIL"));
     const badge=fixture.calls.filter(call=>call.url?.startsWith(BADGE));
     assert.equal(badge.length,1);
     assert.equal(badge[0].options.headers["x-rpc-device_id"],undefined);

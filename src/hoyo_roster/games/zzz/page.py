@@ -32,12 +32,13 @@ def normalize(raw, *, stored=False):
     return result
 
 
-async def run(args, session):
+async def run(args, session, progress):
     return await run_page_game(
         args,
         session,
+        progress=progress,
         game="zzz",
-        batch_size=1,
+        batch_size=24 if session.parallel else 8,
         normalize=normalize,
         source=PageSource(session, "zzz", PAGE, "current-agent-sections"),
     )

@@ -1,10 +1,10 @@
 # 本机使用
 
-**崩坏：星穹铁道暂时无法获取，请不要使用。原神目前不含圣遗物和完整属性面板。** 游戏数据范围见[数据格式](data-format.md)。
+原神、绝区零和星铁均支持官方页面采集。各游戏字段范围见[页面记录](page-observations.md)。
 
 ## 首次使用
 
-在 AI 客户端中请求采集本人原神或绝区零数据，默认并行采集原神与绝区零；显式设置 `parallelGames:false` 可串行执行。每个游戏检查同一客户端内置浏览器的登录态；需要时打开官方登录页，提示本人自行登录，并主动询问是否完成。用户确认后登录模块结束，交给当前游戏继续核验和采集。详细边界以[四模块工作流](workflow.md)和 [local-roster skill](../.agents/skills/local-roster/SKILL.md) 为准。
+在 AI 客户端中请求采集本人角色数据。默认并行调度原神、绝区零和星铁，显式设置 `parallelGames:false` 可串行执行。每款游戏检查同一客户端内置浏览器的登录态。需要登录时，客户端会打开官方登录页，请本人自行操作并确认完成。用户确认后登录模块结束，交给当前游戏继续核验和采集。详细边界以[四模块工作流](workflow.md)和 [local-roster skill](../.agents/skills/local-roster/SKILL.md) 为准。
 
 Codex 使用 Codex 内置浏览器；其他客户端使用自身内置浏览器。该规则与操作系统无关，不表示所有客户端或平台均已验收。客户端没有可用内置浏览器时报告能力缺失，不启动独立系统浏览器。
 
@@ -12,19 +12,19 @@ Codex 使用 Codex 内置浏览器；其他客户端使用自身内置浏览器�
 
 ## 会话中断与恢复
 
-登录和游戏模块交接同一活浏览器会话及页面引用，页面在交接时保持可用。游戏间失效则只恢复当前游戏；采集中失效最多重新登录并重做当前游戏两轮采集一次，已经完成游戏保持不变。
+登录和游戏模块交接同一活浏览器会话及页面引用，页面在交接时保持可用。单个页面出现登录提示时，先复核该游戏，其他游戏可继续。确需人工登录时，未完成的游戏共用一次确认，再复查固定身份，重做未提交游戏的两轮。
 
 浏览器管理登录态，不导出 Cookie/token，不把内置浏览器状态复制到 Python Profile；客户端重启后的持久化尚未验证。只退出某个游戏模块不应退出共享账号。
 
 ## 客户端桥接与离线操作
 
-AI 依[客户端桥接](client-bridge.md)调用 createRosterHost(browser) 和 host.startTask，入口已装配游戏 DOM/API 读源器，无需用户补回调。默认页面路径读取官方身份、拥有名单和当前详情，经两轮比较保存 partial 页面记录，不要求 CDP。DOM 不可用时才检查原 API 路径；两者均不可用时按游戏报告缺失来源，不让用户反复登录解决能力不足。无宿主返回 CLIENT_BROWSER_REQUIRED；单独登录仍不依赖读源器。
+完整同步走[持久化工作流](timed-collection.md)的 `openCollectionWorkflow`。它读取官方身份、拥有名单与当前详情，经两轮对照后保存 partial 页面快照，所需浏览器能力由各游戏独立检查。独立登录和原神、绝区零的低层 API 备用入口见[客户端桥接](client-bridge.md)。
 
 页面输出固定报告 SNAPSHOT_KIND=OFFICIAL_PAGE、COLLECTION_STATUS=PARTIAL 和实际数量；CURRENT_RESULT 指向 page-observations-v1 内的 snapshot.json，可直接打开。字段范围见[页面记录](page-observations.md)。下文 init/inspect/recover/cleanup 的代际流程仅适用于原 API game-results-v3；页面记录使用完整文件原子替换，不创建 API current/候选代际。页面替换后持久化未知时保留文件、停止并核验，不执行 API recover 删除它。
 
 --client-stdio 只用于宿主连接，不在普通终端运行；源响应只在私有管道传递。--runtime-root 只选择仓库外 client-runtime-v1 的会话锁/节流元数据，不存浏览器状态。无需安装独立浏览器驱动。
 
-Python 3.12 包可按 [README](../README.md#安装与离线维护) 安装。已有结果的 init/inspect/recover/cleanup 操作继续使用 CLI；这些操作使用明确游戏/UID 确定离线范围，不要求登录。HSR 仅保留既有离线维护和数据解释。
+Python 3.12 包可按 [README](../README.md#安装与离线维护) 安装。已有结果的 init/inspect/recover/cleanup 操作继续使用 CLI；这些操作使用明确游戏/UID 确定离线范围，不要求登录。星铁支持官方页面采集，既有 API 格式仍可离线维护。
 
 结果默认在已核验的本项目源码仓库 data/；无可核验源码的安装回退系统用户数据目录的 results/。--storage-root 只覆盖结果位置，不依赖 cwd，不写 site-packages。结果按游戏/UID 派生哈希隔离，显示 RESULT_SCOPE、CURRENT_POINTER 和有效时的 CURRENT_RESULT。路径与 UID 反馈时应脱敏。
 

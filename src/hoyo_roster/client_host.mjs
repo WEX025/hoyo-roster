@@ -2,13 +2,17 @@
 import { randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 import { isAbsolute } from "node:path";
+import { pageBatchLimits, pageRoundSource, pageSourceNames } from "./client_page.mjs";
 
+const API_GAMES = ["genshin", "zzz"];
+const PAGE_GAMES = [...API_GAMES, "hsr"];
 const LOGIN_URL = "https://act.mihoyo.com/ys/event/calculator/index.html#/character";
 const SOURCES = Object.freeze({
-  genshin: new Set(["binding", "cultivation-avatar-list", "page:identity", "page:roster", "page:detail"]),
+  genshin: new Set(["binding", "cultivation-avatar-list", ...pageSourceNames]),
+  hsr: new Set([...pageSourceNames, pageRoundSource]),
   zzz: new Set(["binding", "record:avatar/basic", "record:avatar/info", "record:buddy/info",
     "cultivate:user/avatar_basic_list", "cultivate:user/batch_avatar_detail_v2", "cultivate:badge-login",
-    "page:identity", "page:roster", "page:detail"]),
+    ...pageSourceNames]),
 });
 // Share the lease across version-addressed runtime imports in the same client.
 const BROWSER_TASKS = globalThis[Symbol.for("hoyo-roster.browser-tasks")] ??= new WeakSet();
@@ -26,7 +30,7 @@ function failure(code) {
   return error;
 }
 
-export function createClientHost(browser, { readSource = null, sourceNames = null, pageReader = false,
+export function createClientHost(browser, { readSource = null, sourceNames = null, pageReader = false, pageRoundReader = false,
   checkSources = null, prepareService = null, serviceSources = {} } = {}) {
   if (![browser?.tabs?.list, browser?.tabs?.get, browser?.tabs?.new].every(v => typeof v === "function")) {
     throw failure("CLIENT_BROWSER_REQUIRED");
@@ -35,12 +39,13 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
     throw failure("SOURCE_ADAPTER_MISSING");
   }
   if (typeof pageReader !== "boolean" || (pageReader && readSource === null)) throw failure("CLIENT_PROTOCOL_ERROR");
+  if (typeof pageRoundReader !== "boolean" || (pageRoundReader && !pageReader)) throw failure("CLIENT_PROTOCOL_ERROR");
   if ([checkSources, prepareService].some(fn => fn !== null && typeof fn !== "function")) {
     throw failure("CLIENT_PROTOCOL_ERROR");
   }
   // Copy capability declarations so a later caller mutation cannot widen access.
   const supported = Object.fromEntries(Object.entries(SOURCES).map(([game, names]) => [game, new Set(
-    readSource === null ? [] : sourceNames === null ? names : [],
+    readSource === null ? [] : sourceNames === null ? [...names].filter(name => pageRoundReader || name !== pageRoundSource) : [],
   )]));
   if (sourceNames !== null) {
     if (readSource === null || typeof sourceNames !== "object" || Array.isArray(sourceNames)) {
@@ -48,7 +53,7 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
     }
     for (const [game, names] of Object.entries(sourceNames)) {
       if (!Object.hasOwn(SOURCES, game) || !Array.isArray(names) || new Set(names).size !== names.length ||
-          names.some(name => !SOURCES[game].has(name))) throw failure("CLIENT_PROTOCOL_ERROR");
+          names.some(name => !SOURCES[game].has(name) || (name === pageRoundSource && !pageRoundReader))) throw failure("CLIENT_PROTOCOL_ERROR");
       supported[game] = new Set(names);
     }
   }
@@ -68,6 +73,7 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
   }
   const session = randomBytes(16).toString("hex");
   let generation = 0;
+  let pageReads = new AbortController();
   const lifetime = new AbortController();
   let loginPage = null;
   let attached = false;
@@ -75,6 +81,7 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
   let sequence = 0;
   let active = 0;
   let concurrentGames = false;
+  let laneLimit = 1;
   const activeGames = new Set();
   let exclusive = false;
   let started = false;
@@ -139,9 +146,15 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
       if (attached || Object.keys(params).length) throw failure("CLIENT_PROTOCOL_ERROR");
       attached = true;
       return { browser: "client-built-in", source_reader: readSource !== null,
-        ...(pageReader ? { page_reader: true } : {}) };
+        ...(pageReader ? { page_reader: true } : {}), ...(pageRoundReader ? { page_round_reader: true } : {}) };
     }
     if (!attached) throw failure("CLIENT_PROTOCOL_ERROR");
+    if (["service.prepare", "source.read"].includes(method) && Object.hasOwn(params, "generation")) {
+      if (!Number.isSafeInteger(params.generation) || params.generation < 0 || params.generation > generation) {
+        throw failure("CLIENT_PROTOCOL_ERROR");
+      }
+      if (params.generation < generation) throw failure("AUTHENTICATION_REQUIRED");
+    }
     if (method === "source.check") {
       if (Object.keys(params).sort().join(",") !== "game,sources" || !Object.hasOwn(SOURCES, params.game) ||
           !Array.isArray(params.sources) || !params.sources.length ||
@@ -163,7 +176,7 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
     if (method === "service.prepare") {
       const source = services.get(params.game+"\0"+params.service);
       if (!source ||
-          Object.keys(params).sort().join(",") !== "game,params,service") throw failure("CLIENT_PROTOCOL_ERROR");
+          Object.keys(params).filter(key => key !== "generation").sort().join(",") !== "game,params,service") throw failure("CLIENT_PROTOCOL_ERROR");
       if (prepareService === null) throw failure("SOURCE_ADAPTER_MISSING");
       if (!supported[params.game].has(source)) throw failure("CLIENT_SOURCE_UNAVAILABLE");
       const result = await invoke(() => prepareService({ browser, signal: lifetime.signal,
@@ -214,8 +227,23 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
       if (serviceOnly.has(params.game+"\0"+params.source)) throw failure("CLIENT_PROTOCOL_ERROR");
       if (readSource === null) throw failure("SOURCE_ADAPTER_MISSING");
       if (!supported[params.game].has(params.source)) throw failure("CLIENT_SOURCE_UNAVAILABLE");
-      const result = await invoke(() => readSource({ browser, signal: lifetime.signal,
-        game: params.game, source: params.source, params: params.params, body: params.body, generation }));
+      const pageSource = pageReader && params.source.startsWith("page:");
+      const recheck = Object.hasOwn(params, "recheck");
+      if (recheck && (!pageSource || params.source !== "page:identity" || params.recheck !== true ||
+          params.generation !== generation)) throw failure("CLIENT_PROTOCOL_ERROR");
+      const sharedPage = concurrentGames && pageSource;
+      const signal = sharedPage ? AbortSignal.any([lifetime.signal, pageReads.signal]) : lifetime.signal;
+      signal.throwIfAborted();
+      let result;
+      try {
+        result = await invoke(() => readSource({ browser, signal, lifetimeSignal: lifetime.signal,
+          game: params.game, source: params.source, params: params.params, body: params.body, generation, recheck,
+          parallelPages: sharedPage }));
+        signal.throwIfAborted();
+      } catch (error) {
+        if (sharedPage && recheck && error.code === "AUTHENTICATION_REQUIRED") pageReads.abort(error);
+        throw error;
+      }
       if (!result || typeof result.json !== "string" ||
           !Object.hasOwn(result, "evidence") || !Object.hasOwn(result, "origin") || Object.keys(result).length !== 3) {
         throw failure("CLIENT_PROTOCOL_ERROR");
@@ -235,7 +263,7 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
         Object.keys(message).sort().join(",") === "id,method,params,session,version" &&
         (message.method === "session.attach" ? message.session === null : message.session === session);
       if (!valid || lifetime.signal.aborted || (active &&
-          (!lane || exclusive || activeGames.has(lane) || active >= 2))) {
+          (!lane || exclusive || activeGames.has(lane) || active >= laneLimit))) {
         return { version: 1, id: message?.id ?? 0, session, result: null, error: "CLIENT_PROTOCOL_ERROR" };
       }
       active++;
@@ -270,7 +298,10 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
       if (pending !== current) return;
       pending = null;
       if (answer !== "waiting") loginPage = null;
-      if (answer === "completed") generation++;
+      if (answer === "completed") {
+        generation++;
+        pageReads = new AbortController();
+      }
       current.resolve(answer);
     },
 
@@ -281,22 +312,30 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
 
     startTask(options = {}) {
       if (started || attached || active || lifetime.signal.aborted) throw failure("CLIENT_PROTOCOL_ERROR");
-      let python, cwd, game, operation, args;
+      let python, cwd, game, operation, args, crossGameIntervalMs;
       try {
         if (!options || typeof options !== "object" || Array.isArray(options) ||
-            Object.keys(options).some(k => !["python", "cwd", "game", "operation", "storageRoot", "runtimeRoot", "uid", "parallelGames", "collectionRun"].includes(k))) {
+            Object.keys(options).some(k => !["python", "cwd", "game", "operation", "storageRoot", "runtimeRoot", "uid", "parallelGames", "collectionRun", "onCharacters", "crossGameIntervalMs"].includes(k))) {
           throw failure("CLIENT_PROTOCOL_ERROR");
         }
         ({ python, cwd, game = "all", operation = "sync" } = options);
         const validString = v => typeof v === "string" && v.length > 0 && !v.includes("\0");
         if (!validString(python) || !validString(cwd) || !isAbsolute(cwd) ||
-            !["all", "genshin", "zzz", "hsr"].includes(game) || !["sync", "discover", "login"].includes(operation)) {
+            !["all", ...PAGE_GAMES].includes(game) || !["sync", "discover", "login"].includes(operation)) {
           throw failure("CLIENT_PROTOCOL_ERROR");
         }
+        if (options.onCharacters !== undefined && (typeof options.onCharacters !== "function" || operation !== "sync")) throw failure("CLIENT_PROTOCOL_ERROR");
         args = ["-m", "hoyo_roster", "--client-stdio", "--game", game, "--operation", operation];
+        if (options.onCharacters) args.push("--stream-characters");
         if (options.collectionRun !== undefined && (game !== "all" || operation !== "sync" || options.uid !== undefined)) throw failure("CLIENT_PROTOCOL_ERROR");
         if (options.parallelGames !== undefined && typeof options.parallelGames !== "boolean") throw failure("CLIENT_PROTOCOL_ERROR");
         concurrentGames = options.parallelGames !== false && game === "all" && operation !== "login";
+        const staggerPages = concurrentGames && pageReader && operation === "sync";
+        crossGameIntervalMs = options.crossGameIntervalMs;
+        if (crossGameIntervalMs === undefined) crossGameIntervalMs = staggerPages ? 1000 : 2000;
+        if (![1000, 1500, 2000].includes(crossGameIntervalMs) ||
+            (crossGameIntervalMs < 2000 && !staggerPages)) throw failure("CLIENT_PROTOCOL_ERROR");
+        if (staggerPages) args.push("--cross-game-interval-ms", String(crossGameIntervalMs));
         args.push(concurrentGames ? "--parallel-games" : "--no-parallel-games");
         for (const [option, value] of [
           ["--storage-root", options.storageRoot], ["--runtime-root", options.runtimeRoot], ["--uid", options.uid],
@@ -318,6 +357,25 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
       }
       started = true;
       const events = [];
+      const games = operation === "login" ? [] : game === "all" ? (pageReader ? PAGE_GAMES : API_GAMES) : [game];
+      laneLimit = concurrentGames ? games.length : 1;
+      const gameStates = Object.fromEntries(games.map(g => [g, "PENDING"]));
+      let observer = options.onCharacters;
+      const provisional = new Set();
+      function notifyCharacters(game, state, records = []) {
+        if (!observer) return;
+        if (state === "RESET" || state === "COMMITTED") {
+          if (!provisional.delete(game)) return;
+        } else provisional.add(game);
+        const disable = () => {
+          if (observer) events.push("CHARACTER_OBSERVER=FAILED");
+          observer = undefined;
+        };
+        try {
+          const result = observer({ game, state, records });
+          if (result?.then) result.catch(disable);
+        } catch { disable(); }
+      }
       const requests = [];
       let exitCode = null;
       let errorCode = null;
@@ -325,7 +383,7 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
       let streamEnded = false;
       let incoming = Buffer.alloc(0);
       const inFlight = new Set();
-      let nextSourceStart = 0;
+      let lastSourceStart = -Infinity, lastPageGame = null;
       let pumping = false;
       let killTimer = null;
       let queueWake = null;
@@ -358,7 +416,21 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
         if (streamEnded) { stop("CLIENT_PROTOCOL_ERROR"); return; }
         let message;
         try { message = JSON.parse(line); } catch { stop("CLIENT_PROTOCOL_ERROR"); return; }
-        if (message?.event === "report" && Object.keys(message).sort().join(",") === "event,line" && typeof message.line === "string") {
+        if (message?.event === "characters") {
+          if (!options.onCharacters || Object.keys(message).sort().join(",") !== "event,game,records,state" ||
+              !Object.hasOwn(gameStates, message.game) ||
+              gameStates[message.game] !== "COLLECTING" || !["PREVIEW", "MATCHED", "RESET"].includes(message.state) ||
+              !Array.isArray(message.records) || (message.state === "RESET" ? message.records.length !== 0 :
+                message.records.length < 1 || message.records.length > pageBatchLimits[message.game])) {
+            stop("CLIENT_PROTOCOL_ERROR"); return;
+          }
+          notifyCharacters(message.game, message.state, message.records);
+        } else if (message?.event === "report" && Object.keys(message).sort().join(",") === "event,line" && typeof message.line === "string") {
+          const state = /^GAME_STATE=(genshin|zzz|hsr):(CHECKING_IDENTITY|COLLECTING|WAITING_LOGIN|COMPLETED|VERIFIED|NO_ROLES|FAILED|CANCELLED)$/.exec(message.line);
+          if (state && Object.hasOwn(gameStates, state[1])) {
+            gameStates[state[1]] = state[2];
+            if (state[2] !== "COLLECTING") notifyCharacters(state[1], state[2] === "COMPLETED" ? "COMMITTED" : "RESET");
+          }
           if (events.length < 2048) events.push(message.line);
         } else if (message?.event === "end" && Object.keys(message).sort().join(",") === "code,event" &&
                    Number.isInteger(message.code) && message.code >= 0 && message.code <= 255 && !requests.length && !active) {
@@ -366,7 +438,7 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
           streamEnded = true;
           child.stdin.end();
         } else {
-          if (message?.event || requests.length + active >= (concurrentGames ? 2 : 1)) { stop("CLIENT_PROTOCOL_ERROR"); return; }
+          if (message?.event || requests.length + active >= laneLimit) { stop("CLIENT_PROTOCOL_ERROR"); return; }
           requests.push({ message, queued: performance.now() });
           wakeQueue();
         }
@@ -405,17 +477,24 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
         exitCode = errorCode ? 1 : code;
         wakeQueue();
         BROWSER_TASKS.delete(browser);
-        resolve({ code: exitCode, errorCode, events: [...events] });
+        for (const g of games) {
+          notifyCharacters(g, "RESET");
+          if (["PENDING", "CHECKING_IDENTITY", "COLLECTING", "WAITING_LOGIN"].includes(gameStates[g])) {
+            gameStates[g] = errorCode === "LOGIN_CANCELLED" ? "CANCELLED" : "INTERRUPTED";
+          }
+        }
+        resolve({ code: exitCode, errorCode, crossGameIntervalMs, gameStates: { ...gameStates }, events: [...events] });
       }));
       const status = () => ({ done: exitCode !== null, code: exitCode, errorCode,
         question: host.pendingQuestion(), pendingRequests: requests.length,
-        parallelGames: concurrentGames, inFlight: inFlight.size, events: [...events] });
+        gameStates: { ...gameStates }, parallelGames: concurrentGames, inFlight: inFlight.size, events: [...events] });
       return {
         status,
-        async pump({ waitMs = 250, maxRequests = 16, launchBudgetMs = 0 } = {}) {
+        async pump({ waitMs = 250, maxRequests = 16, launchBudgetMs = 0, onProgress } = {}) {
           if (pumping || !Number.isInteger(waitMs) || waitMs < 0 || waitMs > 1000 ||
               !Number.isInteger(maxRequests) || maxRequests < 1 || maxRequests > 64 ||
-              !Number.isFinite(launchBudgetMs) || launchBudgetMs < 0 || launchBudgetMs > 10000) {
+              (onProgress !== undefined && (typeof onProgress !== "function" || launchBudgetMs <= 0)) ||
+              !Number.isFinite(launchBudgetMs) || launchBudgetMs < 0 || launchBudgetMs > (onProgress ? 180000 : 10000)) {
             throw failure("CLIENT_PROTOCOL_ERROR");
           }
           pumping = true;
@@ -423,12 +502,21 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
             // SDK liveness checks only run inside this explicit active tool call.
             await checkPendingPage();
             const deadline = performance.now() + launchBudgetMs;
+            let nextProgress = performance.now() + 10000;
             let handled = 0;
             const ready = new Promise(resolve => { questionReady = resolve; });
-            while (handled < maxRequests) {
+            while (true) {
               if (pending || exitCode !== null || lifetime.signal.aborted) break;
               if (launchBudgetMs && performance.now() >= deadline) break;
-              if (inFlight.size >= (concurrentGames ? 2 : 1)) {
+              if (handled >= maxRequests || (onProgress && performance.now() >= nextProgress)) {
+                if (!onProgress) break;
+                // In-flight readers still belong to this awaited foreground call.
+                await onProgress(status());
+                nextProgress = performance.now() + 10000;
+                handled = 0;
+                continue;
+              }
+              if (inFlight.size >= laneLimit) {
                 await Promise.race([...inFlight, ready]);
                 continue;
               }
@@ -447,17 +535,26 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
                   (launchBudgetMs && performance.now() >= deadline)) break;
               const next = requests[0]?.message;
               const throttled = concurrentGames && ["source.read", "service.prepare"].includes(next?.method);
+              const pageGame = next?.method === "source.read" && pageReader && !next.params?.recheck &&
+                (pageSourceNames.includes(next.params?.source) || next.params?.source === pageRoundSource) &&
+                PAGE_GAMES.includes(next.params?.game) ? next.params.game : null;
+              // Two cross-game gaps are always at least 2 s. Consecutive reads
+              // of one game and both sides of any API/service read use the full 2 s.
+              const interval = lastPageGame && pageGame && lastPageGame !== pageGame ? crossGameIntervalMs : 2000;
+              const nextSourceStart = lastSourceStart + interval;
               if (throttled && nextSourceStart > performance.now()) {
-                if (launchBudgetMs && nextSourceStart >= deadline) break;
-                while (!lifetime.signal.aborted && nextSourceStart > performance.now()) {
-                  await new Promise(resolve => setTimeout(resolve, Math.max(1, Math.min(100, nextSourceStart - performance.now()))));
+                // Consume the remaining foreground budget when this read belongs
+                // to the next window. Returning early would make the runner spin.
+                const wakeAt = launchBudgetMs ? Math.min(nextSourceStart, deadline) : nextSourceStart;
+                while (!lifetime.signal.aborted && wakeAt > performance.now()) {
+                  await new Promise(resolve => setTimeout(resolve, Math.max(1, Math.min(100, wakeAt - performance.now()))));
                 }
-                if (lifetime.signal.aborted) break;
+                if (lifetime.signal.aborted || (launchBudgetMs && performance.now() >= deadline)) break;
               }
               const { message, queued } = requests.shift();
               handled++;
               const began = performance.now(), queueWait = began - queued;
-              if (throttled) nextSourceStart = began + 2000;
+              if (throttled) { lastSourceStart = began; lastPageGame = pageGame; }
               const current = (async () => {
                 const reply = await host.exchange(message);
                 if (lifetime.signal.aborted) return;
@@ -469,6 +566,7 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
                 }
                 events.push("CLIENT_TIMING=" + JSON.stringify({ request: message.id, method: message.method,
                   ...(message.params.game ? { game: message.params.game } : {}), phase: "exchange",
+                  ...(pageGame && crossGameIntervalMs < 2000 ? { pageRead: true } : {}),
                   started: began, queue_wait_ms: queueWait, duration_ms: performance.now() - began }));
               })().catch(() => stop("CLIENT_PROTOCOL_ERROR")).finally(() => { inFlight.delete(current); wakeQueue(); });
               inFlight.add(current);
@@ -476,11 +574,17 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
             // No browser promise survives a normal active tool call. Human login is
             // the sole exception, suspended before further browser work until answered.
             if (inFlight.size && !pending) await Promise.race([Promise.all([...inFlight]), ready]);
-            questionReady = null;
             // Yield to process-close I/O after cancellation; callers may keep pumping.
             if (lifetime.signal.aborted && exitCode === null) await completion;
             return status();
-          } finally { pumping = false; }
+          } catch (error) {
+            // An observation callback can fail while browser work is still active.
+            if (inFlight.size && !pending) {
+              stop("CLIENT_REQUEST_FAILED");
+              await Promise.all([...inFlight]);
+            }
+            throw error;
+          } finally { questionReady = null; pumping = false; }
         },
         completion,
         cancel: () => stop("LOGIN_CANCELLED"),

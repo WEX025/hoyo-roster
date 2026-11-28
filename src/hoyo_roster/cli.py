@@ -61,23 +61,23 @@ def build_parser() -> argparse.ArgumentParser:
     parser = PrivateArgumentParser(
         prog="hoyo-roster",
         description=__doc__,
-        epilog="在线操作须由 AI 客户端内置浏览器宿主建立双向管道；本人在官方页面登录并确认。没有客户端连接时不启动浏览器。崩铁采集暂停。",
+        epilog="在线操作须由 AI 客户端内置浏览器宿主建立双向管道；本人在官方页面登录并确认。没有客户端连接时不启动浏览器。",
     )
     parser.add_argument(
         "--game",
         choices=(*GAMES, "all"),
-        help="选择 genshin/zzz/all；默认 all，登录后自动发现本人 UID；hsr 暂停",
+        help="选择 genshin/zzz/hsr/all；默认 all，登录后自动发现本人 UID",
     )
     parser.add_argument(
         "--uid",
-        help="可选的精确身份选择；默认登录后自动发现，无需预先填写；仍须官方 Binding 核验",
+        help="可选的精确身份选择；默认登录后自动发现，无需预先填写；仍须官方身份核验",
     )
     parser.add_argument("--operation", choices=OPERATIONS, default="sync")
     parser.add_argument(
         "--parallel-games",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="默认交叠两游戏；--no-parallel-games 改为串行；共享会话锁和两秒节流",
+        help="默认交叠各游戏；--no-parallel-games 改为串行；跨游戏普通页面同步默认间隔一秒，同游戏两秒",
     )
     parser.add_argument(
         "--storage-root",
@@ -88,6 +88,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--client-stdio", action="store_true", help="客户端宿主专用双向管道；不要在普通终端运行"
     )
+    parser.add_argument(
+        "--cross-game-interval-ms",
+        choices=(1000, 1500, 2000),
+        type=int,
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument("--stream-characters", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--collection-run", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--run-id", help="owned candidate UUID for explicit cleanup")
     parser.add_argument(
@@ -100,8 +107,6 @@ def build_parser() -> argparse.ArgumentParser:
 def select_configuration(args):
     if args.game is None:
         raise WorkspaceError("GAME_REQUIRED")
-    if args.game == "hsr" and args.operation in {"login", "sync"}:
-        raise WorkspaceError("GAME_PAUSED")
     if args.uid is None:
         raise WorkspaceError("UID_REQUIRED")
     if args.run_id is not None and args.operation != "cleanup-candidate":

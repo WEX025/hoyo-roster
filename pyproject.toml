@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "hoyo-roster"
 version = "0.1.0rc1"
-description = "Private Genshin/ZZZ snapshot tooling with client browser source readers; HSR paused"
+description = "Private Genshin, ZZZ and Star Rail snapshots from the client browser"
 readme = "README.md"
 requires-python = "==3.12.*"
 license = "MIT"
@@ -18,7 +18,6 @@ dev = ["pytest==8.4.1", "ruff==0.12.7", "build==1.6.1"]
 
 [project.scripts]
 hoyo-roster = "hoyo_roster.cli:main"
-hoyo-roster-analyze = "hoyo_roster.collection_analysis:main"
 hoyo-roster-workflow = "hoyo_roster.collection_control:main"
 
 [tool.hatch.build.targets.wheel]

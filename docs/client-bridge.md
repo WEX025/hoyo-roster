@@ -2,17 +2,19 @@
 
 ## 正式入口
 
-AI 在当前客户端的 JavaScript 运行时导入 src/hoyo_roster/client_runtime.mjs，调用 createRosterHost(browser)。browser 必须是已通过客户端文档选定的实际内置浏览器对象；不能传浏览器 ID，不能另开独立浏览器。这个装配入口直接连接两游戏的读源实现，不再要求执行 AI 临时编写 readSource。
+AI 在当前客户端的 JavaScript 运行时导入 src/hoyo_roster/client_runtime.mjs，调用 createRosterHost(browser)。browser 必须是已通过客户端文档选定的实际内置浏览器对象；不能传浏览器 ID，不能另开独立浏览器。这个装配入口直接连接三个游戏的读源实现，不再要求执行 AI 临时编写 readSource。
 
-默认优先页面 DOM 路径：page:identity、page:roster、page:detail，经同一宿主和管道执行；不依赖 CDP。页面记录的来源、字段及 partial 保存契约见[页面记录](page-observations.md)。只有 DOM 接口不可用时才检查下述保留的 API 路径，不能把缺 CDP 当作页面读取失败。
+默认优先页面 DOM 路径：page:identity、page:roster、page:detail，经同一宿主和管道执行；不依赖 CDP。页面记录的来源、字段及 partial 保存契约见[页面记录](page-observations.md)。原神和绝区零通过非持久化串行入口可在 DOM 能力缺失时检查备用 API。持久化工作流使用三款游戏的页面来源。
 
 单独执行登录可以导入 client_host.mjs 并调用 createClientHost(browser)；登录本身没有读源依赖。后者是低层宿主，省略适配器不能用于采集，返回 SOURCE_ADAPTER_MISSING；生产 createRosterHost 已装配适配器，所选客户端没有必要能力时返回 CLIENT_SOURCE_UNAVAILABLE。这两个状态不能混淆。
 
 先安装当前 Python 包，核对与所选源码一致，再调用 host.startTask，传 python、cwd、operation（sync/discover/login）、game（默认 all），可选 storageRoot、runtimeRoot、uid。宿主以参数数组启动 Python 私有工作进程，不使用 shell；协议不出现在可见终端。
 
-默认在同一任务交叠两游戏；`parallelGames: false`（CLI 为 `--no-parallel-games`）用于串行兼容/对照。会话锁和浏览器占用仍唯一，各游戏来源内部串行；最多两条不同游戏请求在途。私有管道按递增请求 ID 接收、按对应 ID 返回，回复可乱序。控制/登录请求保持排他，并发恢复先收拢在途读源后统一登录和核验，再串行重做未提交游戏。共享两秒来源间隔同时由 Python 调度和并发宿主实际启动端约束。
+默认在同一任务调度三款游戏；`parallelGames: false`（CLI 为 `--no-parallel-games`）用于串行兼容/对照。会话锁和浏览器占用仍唯一。页面同步最多三款游戏各有一条读源请求在途。每条页面读源可使用有限数量的任务页面。游戏核验拥有名单并逐页核验身份，然后向各页面分配角色。私有管道按递增请求 ID 接收、按对应 ID 返回，回复可乱序。控制/登录请求保持排他，页面身份读源可附带 recheck=true 和当前 generation，要求在同一会话刷新该游戏。只有该复核仍报告认证失效时才收拢当前在途读源，统一登录和核验，恢复原调度模式，各自重做未提交的两轮。并行页面同步跨游戏默认一秒、同游戏至少两秒，两项间隔均由 Python 调度和并发宿主实际启动端约束。
 
-## 分层与历史代码迁移
+## 分层与读源适配器
+
+并行星铁采集可通过 `page:round` 在同一条读源请求中先核验身份，再读取本轮拥有名单。已提交快照的恢复、登录复核和写入前身份检查继续单独读取身份。
 
 | 文件 | 职责 |
 |---|---|
@@ -23,11 +25,11 @@ AI 在当前客户端的 JavaScript 运行时导入 src/hoyo_roster/client_runti
 | games/*/page_source.mjs | 各游戏官方页面选择器、同步/拥有/当前值的判断 |
 | games/*/page.py | 各游戏页面字段映射与保存流程调用 |
 | page_source.py / page_snapshot.py | 页面来源协议核验、注入的游戏策略、两轮比较及独立原子存储 |
-| games/genshin/client_source.mjs | 原神 Binding 与养成请求覆盖；移植 donor d2b70ac 的 OfficialCollector |
-| games/zzz/client_source.mjs | 绝区零注册接口、DS、设备头准备与服务初始化回执；移植同一 donor 的 BrowserTransport/页面准备 |
+| games/genshin/client_source.mjs | 原神 Binding 与养成请求覆盖 |
+| games/zzz/client_source.mjs | 绝区零注册接口、DS、设备头准备与服务初始化回执 |
 | games/zzz/endpoints.py | 游戏服务初始化及一次局部刷新、名单闭合、详情与邦布的业务次序 |
 
-两游戏不互相导入。公共层接受注入回调与契约；装配入口只选择插件，不核验游戏身份。登录只打开页面、提示本人登录并等待确认；服务准备属于游戏。没有恢复历史 Profile 驱动、短信自动化或认证材料导出。
+各游戏的实现彼此独立。公共层接受注入回调与契约；装配入口只选择插件，不核验游戏身份。登录只打开页面、提示本人登录并等待确认；服务准备属于游戏。没有恢复历史 Profile 驱动、短信自动化或认证材料导出。
 
 ## API 路径的能力与来源
 
@@ -35,7 +37,7 @@ API 读取器仅在所选标签页明确声明 cdp 能力时使用公开 CdpTabC
 
 原神监听实际 Network 请求、响应与完成事件，记录真实请求体、分页及来源，再通过 getResponseBody 读取原始 JSON 文本。绝区零通过同一标签页/会话中的浏览器原生请求调用注册接口；不导出 Cookie，不由 Node/Python HTTP 客户端重放。Origin/Referer 由浏览器决定，不伪造这两个头。SDK 拒绝或页面请求被阻断时明确失败，不换路线绕过。
 
-设备头仅访问 donor 指定的少数 x-rpc 字段，留在当前 JavaScript 宿主内；不访问 Cookie/Authorization 值。用户确认一次新的登录后，宿主递增 generation，游戏插件丢弃上代设备头缓存并在后续读源时准备。初始化响应可能含认证材料，宿主只判断固定 HTTP/业务状态并丢弃响应体，经 service.prepare 返回 ready 与观察到的 origin；认证内容不进入 Python 管道。
+设备头仅访问适配器声明的少数 x-rpc 字段，留在当前 JavaScript 宿主内；不访问 Cookie/Authorization 值。用户确认一次新的登录后，宿主递增 generation，游戏插件丢弃上代设备头缓存并在后续读源时准备。初始化响应可能含认证材料，宿主只判断固定 HTTP/业务状态并丢弃响应体，经 service.prepare 返回 ready 与观察到的 origin；认证内容不进入 Python 管道。
 
 业务 source.read 只返回 json、evidence、origin。json 保留原始文本，不进行 JavaScript 浮点解析再编码；Base64 先解码并严格检查 UTF-8。origin 为实际观察的 url、method、status、redirected，Python 再核验本游戏不可变端点。拒绝跳转、事件缺口、缓存/Service Worker 响应与非法来源；HTTP 429、风险状态停止账号任务。
 
@@ -51,9 +53,9 @@ API 读取器仅在所选标签页明确声明 cdp 能力时使用公开 CdpTabC
 
 ## 推进与登录交接
 
-每个客户端工具回合内显式 await pumpWindow(task)。串行逐条推进；并发以十秒启动预算调度至多两条不同游戏读源，返回前收拢全部在途浏览器动作，登录问题立即交还。管道回调只入队，不在后台调用浏览器；每个来源步骤包括页面准备，总期限45秒。超时和取消中止后续动作，迟到结果被丢弃，不提交数据。CLIENT_TIMING 只记录请求序号、固定方法/游戏、队列等待与处理跨度，供区分排队和页面执行，不包含业务参数或结果。
+每个客户端工具回合内显式 await pumpWindow(task)。串行逐条推进；并发以十秒启动预算调度至多三条不同游戏读源，返回前收拢全部在途浏览器动作，登录问题立即交还。管道回调只入队，不在后台调用浏览器；每个来源步骤包括页面准备，总期限45秒。超时和取消中止后续动作，迟到结果被丢弃，不提交数据。CLIENT_TIMING 只记录请求序号、固定方法/游戏、队列等待与处理跨度，供区分排队和页面执行，不包含业务参数或结果。
 
-客户端允许长前台调用时，在同一活跃调用内循环 await 多个 pumpWindow，避免每个十秒窗口返回模型造成调度空档。前台分段须以实际外层工具期限为准，预留在途来源收拢时间。当前实测桌面外层期限300秒，采用180秒启动预算、270秒执行超时；到预算后收拢并主动交还，下一调用立即继续同一任务。不同客户端单独核验预算；不能把执行移到工具调用外的后台循环。完整窗口、调用衔接和来源处理跨度分别记录。
+客户端允许长前台调用时，使用 pumpSlice 在同一活跃调用内持续派发，约每十秒记录进度，某款游戏耗时较长的请求可以跨越计时窗口。前台分段须以实际外层工具期限为准，预留在途来源收拢时间。当前实测桌面外层期限300秒，采用180秒启动预算、270秒执行超时；到预算后收拢并主动交还，下一调用立即继续同一任务。不同客户端单独核验预算；不能把执行移到工具调用外的后台循环。完整窗口、调用衔接和来源处理跨度分别记录。
 
 pump 遇到登录确认即返回；host.pendingQuestion() 给出 attempt、问题及选项。AI 对新 attempt 主动询问本人是否完成官方页面登录，并保留问题和 attempt 的关联。调用 host.answerLogin("completed", question.attempt) 只沿用针对本次尝试的明确确认；尚未完成用 waiting，取消用 cancel。认证再次失效是新尝试，旧答复不适用。pendingQuestion 不含凭据。保留 host/task 和页面，不在 JavaScript 中阻塞等待人类答复。
 
@@ -77,4 +79,4 @@ worker 的 report/end 帧只承载固定状态、必要本机路径与退出码�
 
 tests/test_client_sources.mjs 在浏览器事件边界提供合成输入，执行真正的请求构造、观察、读源插件、生产宿主、Python worker、双次采集及保存；另测精确文本、服务认证信息隔离、重登后缓存失效、事件缺口、跳转、能力拒绝与超时。tests/test_service_session.py 检查游戏服务初始化/刷新与账号登录解耦。该证据不能替代真实官方数据与当前客户端能力的验收；最新实测见[验证状态](release-validation.md)。
 
-tests/test_client_pages.mjs 回归同一活浏览器、页面来源、稳定加载、取消和临时视口恢复；tests/test_page_workflow.py 用合成 DOM 记录运行实际页面来源协议、共享登录/过期恢复、两游戏两轮及原子保存。选择器和当前字段还需由真实内置浏览器验收，不能只依赖注入记录。
+tests/test_client_pages.mjs 回归同一活浏览器、页面来源、稳定加载、取消和临时视口恢复；tests/test_page_workflow.py 用合成 DOM 记录运行实际页面来源协议、共享登录/过期恢复、三款游戏的两轮及原子保存。选择器和当前字段还需由真实内置浏览器验收，不能只依赖注入记录。

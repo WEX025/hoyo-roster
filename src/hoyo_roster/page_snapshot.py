@@ -11,7 +11,11 @@ import time
 import portalocker
 
 from . import paths, platform_io as io
-from .errors import AuthenticationRequired, SourceDataInvalid, WrongAccount, WorkspaceError
+from .errors import (
+    SourceDataInvalid,
+    WrongAccount,
+    WorkspaceError,
+)
 from .game_runtime import GameResult, RoleResult
 from .models import OwnedRole
 from .storage.common import AtomicWriteError, MetadataError, atomic_write_metadata, load_metadata
@@ -44,7 +48,15 @@ def identity(value, game):
 
 
 def roster(value):
-    if not isinstance(value, dict) or set(value) not in ({"rows"}, {"rows", "excluded_unowned"}):
+    if (
+        not isinstance(value, dict)
+        or "rows" not in value
+        or value.keys() - {"rows", "excluded_unowned", "detail_batch_limit"}
+    ):
+        raise SourceDataInvalid()
+    if "detail_batch_limit" in value and (
+        type(value["detail_batch_limit"]) is not int or not 1 <= value["detail_batch_limit"] <= 1000
+    ):
         raise SourceDataInvalid()
     rows = value["rows"]
     if not isinstance(rows, list) or not rows or len(rows) > 1000:
@@ -63,7 +75,7 @@ def roster(value):
         type(value["excluded_unowned"]) is not int or value["excluded_unowned"] < 0
     ):
         raise SourceDataInvalid()
-    return sorted(result, key=lambda row: row["name"])
+    return result
 
 
 def validate_snapshot(value, game, normalize):
@@ -177,24 +189,43 @@ class PageSnapshotStore:
         return True
 
 
-async def run_page_game(args, session, *, game, source, normalize, batch_size):
+async def run_page_game(
+    args, session, *, progress, game, source, normalize, batch_size, allow_pending_details=False
+):
     game_started = time.monotonic()
     print(f"PAGE_GAME_BEGIN={game}", flush=True)
+    checkpoint = getattr(args, "_collection_checkpoint", None)
+    combined = (
+        game == "hsr"
+        and args.operation == "sync"
+        and session.parallel
+        and session.client.page_round_reader
+        and (checkpoint is None or game not in checkpoint.store.read()["completed"])
+    )
 
-    async def check():
-        value = await source.read("identity")
-        return identity(value, game), value
+    async def check(*, recheck=False, round_start=True, expected=None):
+        if combined and round_start and not recheck:
+            params = {"uid": expected.uid, "region": expected.region} if expected else None
+            value = await source.read("round", params)
+            if (
+                not isinstance(value, dict)
+                or set(value) != {"profile", "roster"}
+                or not isinstance(value["roster"], dict)
+            ):
+                raise SourceDataInvalid()
+            return identity(value["profile"], game), value["profile"], value["roster"]
+        value = await source.read("identity", recheck=recheck)
+        return identity(value, game), value, None
+
+    async def probe():
+        return await check(recheck=True)
 
     async def pinned_check():
-        return (await check())[0]
+        return ((await probe())[0],)
 
-    try:
-        role, profile = await check()
-    except AuthenticationRequired:
-        recovered = await session.recover(verify_current=check)
-        role, profile = recovered
-    session.pin(game, (role,), lambda: _role_tuple(pinned_check))
-    checkpoint = getattr(args, "_collection_checkpoint", None)
+    role, profile, first_roster = await session.identity(check, probe=probe)
+    initial = (profile, first_roster)
+    session.pin(game, (role,), pinned_check)
     if checkpoint is not None:
         checkpoint.pin(game, role)
     if args.uid is not None and args.uid != role.uid:
@@ -202,38 +233,76 @@ async def run_page_game(args, session, *, game, source, normalize, batch_size):
     if args.operation == "discover":
         return GameResult(game, "PASS", (RoleResult(role, "VERIFIED"),))
 
-    async def collect():
-        observed_role, current_profile = await check()
-        if observed_role != role:
-            raise WrongAccount()
+    publish = getattr(args, "_character_event", None)
+
+    def observed_details(chunk, names):
+        if not isinstance(chunk, dict) or not isinstance(chunk.get("details"), list):
+            raise SourceDataInvalid()
+        if set(chunk) != {"details"} and (
+            not (combined or allow_pending_details)
+            or set(chunk) != {"details", "pending"}
+            or not isinstance(chunk["pending"], list)
+            or not chunk["pending"]
+        ):
+            raise SourceDataInvalid()
+        normalized = [normalize(raw) for raw in chunk["details"]]
+        mapped = {item["name"]: item for item in normalized}
+        remaining = [name for name in names if name not in mapped]
+        if (
+            not mapped
+            or len(normalized) != len(mapped)
+            or not mapped.keys() <= set(names)
+            or chunk.get("pending", []) != remaining
+        ):
+            raise SourceDataInvalid()
+        return mapped
+
+    async def read_pass(profile, raw_roster, previous=None):
         params = {"uid": role.uid, "region": role.region}
-        rows = roster(await source.read("roster", params))
-        details = []
-        for start in range(0, len(rows), batch_size):
-            names = [r["name"] for r in rows[start : start + batch_size]]
-            chunk = await source.read("detail", {**params, "names": names})
-            if (
-                not isinstance(chunk, dict)
-                or set(chunk) != {"details"}
-                or not isinstance(chunk["details"], list)
-            ):
-                raise SourceDataInvalid()
-            mapped = [normalize(raw) for raw in chunk["details"]]
-            if len(mapped) != len(names) or {d["name"] for d in mapped} != set(names):
-                raise SourceDataInvalid()
-            details.extend(mapped)
-            print(f"PAGE_DETAILS_DONE={len(details)}", flush=True)
-        if (await check())[0] != role:
-            raise WrongAccount()
-        details.sort(key=lambda d: d["name"])
+        if raw_roster is None:
+            raw_roster = await source.read("roster", params)
+        observed = roster(raw_roster)
+        limit = min(batch_size, raw_roster.get("detail_batch_limit", batch_size))
+        rows = sorted(observed, key=lambda row: row["name"])
+        if previous is not None and rows != previous["roster"]:
+            raise SourceDataInvalid()
+        previous_details = {item["name"]: item for item in previous["details"]} if previous else {}
+        details = {}
+        # Follow the page's visual order for interaction locality. Check both
+        # passes by name and keep the saved snapshot in canonical order.
+        for start in range(0, len(observed), limit):
+            batch = observed[start : start + limit]
+            while batch:
+                names = [row["name"] for row in batch]
+                chunk = await source.read("detail", {**params, "names": names})
+                mapped = observed_details(chunk, names)
+                collected = [row for row in batch if row["name"] in mapped]
+                if any(
+                    mapped[row["name"]].get("level", row["level"]) != row["level"]
+                    for row in collected
+                ):
+                    raise SourceDataInvalid()
+                if previous is not None and any(
+                    item != previous_details[name] for name, item in mapped.items()
+                ):
+                    raise SourceDataInvalid()
+                details.update(mapped)
+                if publish:
+                    publish(
+                        game,
+                        "PREVIEW" if previous is None else "MATCHED",
+                        [{**row, "detail": mapped[row["name"]]} for row in collected],
+                    )
+                print(f"PAGE_DETAILS_DONE={len(details)}", flush=True)
+                batch = [row for row in batch if row["name"] not in mapped]
         return {
             "format": "hoyo-roster-page-v1",
             "game": game,
             "state": "partial",
             "scope": "rendered-owned-characters",
-            "profile": current_profile,
+            "profile": profile,
             "roster": rows,
-            "details": details,
+            "details": [details[row["name"]] for row in rows],
             "synced_at": "2000-01-01T00:00:00Z",
         }
 
@@ -258,74 +327,93 @@ async def run_page_game(args, session, *, game, source, normalize, batch_size):
                     ),
                 ),
             )
-        for attempt in range(2):
+
+        progress.update("COLLECTING")
+
+        async def checked_profile(*, round_start=True):
+            observed_role, profile, raw_roster = await check(round_start=round_start, expected=role)
+            if observed_role != role:
+                raise WrongAccount()
+            return profile, raw_roster
+
+        async def read_passes():
+            nonlocal initial
+            # Consume the boundary exactly once; any restart needs fresh evidence.
+            profile, current_roster = initial if initial is not None else await checked_profile()
+            initial = None
             try:
                 print(f"PAGE_COLLECTION={game}\nPAGE_PASS=1", flush=True)
-                first = await collect()
-                print("PAGE_PASS=2", flush=True)
-                second = await collect()
-                validation_started = time.monotonic()
-                if first != second:
+                first = await read_pass(profile, current_roster)
+                middle, middle_roster = await checked_profile()
+                if middle != profile:
                     raise SourceDataInvalid()
-                validate_snapshot(second, game, normalize)
-                print(
-                    "PAGE_TIMING="
-                    + json.dumps(
-                        {
-                            "game": game,
-                            "phase": "validate",
-                            "duration_ms": (time.monotonic() - validation_started) * 1000,
-                        }
+                print("PAGE_PASS=2", flush=True)
+                second = await read_pass(middle, middle_roster, first)
+                final, _ = await checked_profile(round_start=False)
+                if final != middle:
+                    raise SourceDataInvalid()
+                return second
+            except BaseException:
+                if publish:
+                    publish(game, "RESET", [])
+                raise
+
+        try:
+            second = await session.collect(game, read_passes)
+            validation_started = time.monotonic()
+            validate_snapshot(second, game, normalize)
+            print(
+                "PAGE_TIMING="
+                + json.dumps(
+                    {
+                        "game": game,
+                        "phase": "validate",
+                        "duration_ms": (time.monotonic() - validation_started) * 1000,
+                    }
+                ),
+                flush=True,
+            )
+            second["synced_at"] = (
+                datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+            )
+            save_started = time.monotonic()
+            changed = store.save(second)
+            if checkpoint is not None:
+                checkpoint.commit(game, store.current_file)
+            print(
+                "PAGE_TIMING="
+                + json.dumps(
+                    {
+                        "game": game,
+                        "phase": "save",
+                        "duration_ms": (time.monotonic() - save_started) * 1000,
+                    }
+                ),
+                flush=True,
+            )
+        except AtomicWriteError:
+            return GameResult(
+                game,
+                "FAIL",
+                (
+                    RoleResult(
+                        role,
+                        "FAIL",
+                        "ATOMIC_DURABILITY_UNKNOWN",
+                        result_scope=store.root,
+                        current_result=store.current_file,
+                        commit_state="DURABILITY_UNKNOWN",
                     ),
-                    flush=True,
-                )
-                second["synced_at"] = (
-                    datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-                )
-                save_started = time.monotonic()
-                changed = store.save(second)
-                if checkpoint is not None:
-                    checkpoint.commit(game, store.current_file)
-                print(
-                    "PAGE_TIMING="
-                    + json.dumps(
-                        {
-                            "game": game,
-                            "phase": "save",
-                            "duration_ms": (time.monotonic() - save_started) * 1000,
-                        }
-                    ),
-                    flush=True,
-                )
-                break
-            except AuthenticationRequired:
-                if attempt:
-                    raise
-                print("AUTH_RECOVERY=RESTART_CURRENT_GAME", flush=True)
-                await session.recover()
-            except AtomicWriteError:
-                return GameResult(
-                    game,
-                    "FAIL",
-                    (
-                        RoleResult(
-                            role,
-                            "FAIL",
-                            "ATOMIC_DURABILITY_UNKNOWN",
-                            result_scope=store.root,
-                            current_result=store.current_file,
-                            commit_state="DURABILITY_UNKNOWN",
-                        ),
-                    ),
-                    error_code="ATOMIC_DURABILITY_UNKNOWN",
-                )
-            except (MetadataError, io.UnsafePath, OSError):
-                return GameResult(
-                    game,
-                    "FAIL",
-                    (RoleResult(role, "FAIL", "PAGE_SAVE_FAILED", result_scope=store.root),),
-                    error_code="PAGE_SAVE_FAILED",
-                )
+                ),
+                error_code="ATOMIC_DURABILITY_UNKNOWN",
+            )
+        except (MetadataError, io.UnsafePath, OSError):
+            return GameResult(
+                game,
+                "FAIL",
+                (RoleResult(role, "FAIL", "PAGE_SAVE_FAILED", result_scope=store.root),),
+                error_code="PAGE_SAVE_FAILED",
+            )
     print(
         "PAGE_TIMING="
         + json.dumps(
@@ -359,7 +447,3 @@ async def run_page_game(args, session, *, game, source, normalize, batch_size):
             ),
         ),
     )
-
-
-async def _role_tuple(check):
-    return (await check(),)

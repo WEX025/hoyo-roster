@@ -3,6 +3,21 @@ import { checkSignal, sourceFailure } from "./client_network.mjs";
 import { createMetrics } from "./client_metrics.mjs";
 
 export const pageSourceNames = Object.freeze(["page:identity", "page:roster", "page:detail"]);
+export const pageRoundSource = "page:round";
+export const pagePanelLimits = Object.freeze({ genshin: 8, zzz: 8, hsr: 12 });
+export const pageLaneCounts = Object.freeze({ genshin: 3, zzz: 3, hsr: 7 });
+export const pageBatchLimits = Object.freeze({
+  genshin: 96,
+  zzz: pagePanelLimits.zzz * pageLaneCounts.zzz,
+  hsr: 48,
+});
+
+const SELECTOR_DEADLINE = /^(?:Error: )?(?:Timed out after [0-9]+ms (?:waiting for|evaluating) selector |Playwright selector deadline exceeded(?:\r?\n|$))/;
+
+export function missedPageAction(error) {
+  if (typeof error.code === "string") return error.code === "SOURCE_REQUEST_NOT_OBSERVED";
+  return error.name === "TimeoutError" || SELECTOR_DEADLINE.test(error.message ?? "");
+}
 
 // Bound the client's supported DOM scope setup as well as script execution.
 // The source deadline still owns cancellation and drains pending UI calls.
@@ -10,14 +25,65 @@ export function readDom(target, read, argument) {
   return target.evaluate(read, argument, { timeoutMs: 5000 });
 }
 
-export function createPageBrowser(browser, metrics = createMetrics()) {
+function samplePageState({ viewport = false, login = false, expected } = {}) {
+  const matches = !expected || location.origin + location.pathname === expected;
+  if (!matches) return { matches, loginVisible: false };
+  const state = { matches, loginVisible: false };
+  if (viewport) {
+    state.width = document.documentElement.clientWidth;
+    state.height = document.documentElement.clientHeight;
+    const notices = document.querySelectorAll('[role="alert"],[role="dialog"],[aria-live],.van-toast,.el-message,.gt-toast');
+    for (const notice of notices) {
+      if (!notice.getClientRects().length || getComputedStyle(notice).visibility !== "visible") continue;
+      const text = notice.innerText ?? "";
+      if (/(?:请求|访问|操作)(?:过于|太过|太)?频繁|too many requests/i.test(text)) state.restriction = "RATE_LIMITED";
+      else if (/请(?:先)?完成安全验证|触发风控/.test(text)) state.restriction = "RISK_CONTROL";
+      if (state.restriction) return state;
+    }
+  }
+  if (login) {
+    // Only read rendered text and field presence, never login input values.
+    const fields = Array.from(document.querySelectorAll("input"));
+    const visible = e => e.getClientRects().length > 0 && getComputedStyle(e).visibility !== "hidden";
+    state.loginVisible = fields.some(e => visible(e) && /手机号|验证码/.test(e.getAttribute("placeholder") ?? "")) ||
+      Array.from(document.querySelectorAll("button,a,div,span,p")).some(e => !e.children.length && visible(e) &&
+        ["登录", "去登录", "立即登录", "你还没有登录哦", "登录后可查看已有角色数据",
+          "需要先登录才能使用养成指南工具", "通行证登录已失效，请重新登录以切换角色"].includes(e.innerText?.trim()));
+  }
+  return state;
+}
+
+export async function hitPoint(target) {
+  try {
+    return await target.evaluate(element => {
+      const box = element.getBoundingClientRect();
+      const x = Math.round(box.x + box.width / 2), y = Math.round(box.y + box.height / 2);
+      return box.width && box.height && element.contains(document.elementFromPoint(x, y)) ? [x, y] : null;
+    }, undefined, { timeoutMs: 400 });
+  } catch (error) {
+    if (missedPageAction(error)) return null;
+    throw error;
+  }
+}
+
+export function createPageBrowser(browser, metrics = createMetrics(), boundTab = null) {
   const retained = new Map();
+  const peers = new Set();
+  let released = false;
   let viewportLease = false;
   async function call(signal, action) {
     checkSignal(signal);
-    const value = await action();
-    checkSignal(signal);
-    return value;
+    try {
+      const value = await action();
+      checkSignal(signal);
+      return value;
+    } catch (error) {
+      checkSignal(signal);
+      if (typeof error.code !== "string" && SELECTOR_DEADLINE.test(error.message ?? "")) {
+        throw sourceFailure("SOURCE_REQUEST_NOT_OBSERVED");
+      }
+      throw error;
+    }
   }
   async function navigate(tab, url, signal, { reload = false } = {}) {
     const expected = new URL(url);
@@ -68,6 +134,7 @@ export function createPageBrowser(browser, metrics = createMetrics()) {
     return tab;
     async function retry() {
       return metrics.measure("page.navigation-retry", async () => {
+        if (boundTab) throw sourceFailure("CLIENT_PAGE_UNAVAILABLE");
         // Some clients cannot operate a data: error document at all. Open the
         // SAME approved HTTPS address in this browser; retain the original tab.
         tab = await call(signal, () => browser.tabs.new());
@@ -81,7 +148,9 @@ export function createPageBrowser(browser, metrics = createMetrics()) {
   }
   async function page(url, signal) {
     const step = (name, action) => metrics.measure(name, () => call(signal, action));
-    const tabs = await step("page.tabs-list", () => browser.tabs.list());
+    const tabs = await step("page.tabs-list", async () => boundTab
+      ? [{ id: boundTab.id, url: await boundTab.url() }]
+      : (await browser.tabs.list()).filter(tab => ![...peers].some(peer => peer.tab.id === tab.id)));
     const expected = new URL(url);
     const prior = retained.get(url);
     let found = tabs.find(t => t.id === prior?.id);
@@ -91,25 +160,29 @@ export function createPageBrowser(browser, metrics = createMetrics()) {
     };
     if (found && !matches(found.url)) throw sourceFailure("SOURCE_DATA_INVALID");
     found ??= tabs.filter(t => matches(t.url)).at(-1);
-    let tab = await step("page.tab-resolve", () => found ? (found.id === prior?.id ? prior : browser.tabs.get(found.id)) : browser.tabs.new());
+    if (boundTab && !found) throw sourceFailure("SOURCE_DATA_INVALID");
+    let tab = await step("page.tab-resolve", () => boundTab ?? (found ?
+      (found.id === prior?.id ? prior : browser.tabs.get(found.id)) : browser.tabs.new()));
     if (![tab.playwright?.evaluate, tab.playwright?.domSnapshot, tab.playwright?.locator,
       tab.playwright?.getByText].every(f => typeof f === "function")) {
       if (!found) await call(signal, () => tab.close());
       throw sourceFailure("CLIENT_SOURCE_UNAVAILABLE");
     }
     if (!found) tab = await navigate(tab, url, signal);
-    let size = await step("page.viewport-read", () => readDom(tab.playwright, () => ({
-      width: document.documentElement.clientWidth, height: document.documentElement.clientHeight,
-    })));
+    async function readViewport() {
+      const state = await step("page.viewport-read", () => readDom(tab.playwright, samplePageState, { viewport: true }));
+      if (state.restriction) throw sourceFailure(state.restriction);
+      return state;
+    }
+    let size = await readViewport();
+    if (boundTab && (!size.width || !size.height)) throw sourceFailure("CLIENT_PAGE_UNAVAILABLE");
     if (found && (!size.width || !size.height)) {
       // Retained panel webviews can become unmounted. A new tab in this SAME
       // browser shares its live session; do not copy credentials or close user tabs.
       tab = await call(signal, () => browser.tabs.new());
       tab = await navigate(tab, url, signal);
       await call(signal, () => tab.playwright.domSnapshot());
-      size = await step("page.viewport-read", () => readDom(tab.playwright, () => ({
-        width: document.documentElement.clientWidth, height: document.documentElement.clientHeight,
-      })));
+      size = await readViewport();
     }
     if (!size.width || !size.height) {
       const capabilities = await call(signal, () => browser.capabilities?.list?.() ?? []);
@@ -119,13 +192,11 @@ export function createPageBrowser(browser, metrics = createMetrics()) {
       // repair, never a device-emulation or screenshot-size preference.
       await call(signal, () => viewport.set({ width: 1280, height: 900 }));
       viewportLease = true;
-      const repaired = await step("page.viewport-read", () => readDom(tab.playwright, () => ({
-        width: document.documentElement.clientWidth, height: document.documentElement.clientHeight,
-      })));
+      const repaired = await readViewport();
       if (!repaired.width || !repaired.height) throw sourceFailure("CLIENT_PAGE_UNAVAILABLE");
     }
     if (!matches(await step("page.url-read", () => tab.url()))) throw sourceFailure("SOURCE_DATA_INVALID");
-    if (tab !== prior) await call(signal, () => tab.markHandoff());
+    if (tab !== prior && !boundTab) await call(signal, () => tab.markHandoff());
     retained.set(url, tab);
     return tab;
   }
@@ -133,9 +204,9 @@ export function createPageBrowser(browser, metrics = createMetrics()) {
     try { await page(url, signal); return true; }
     catch (e) { if (e.code === "CLIENT_SOURCE_UNAVAILABLE") return false; throw e; }
   }
-  async function wait(signal, read, accept, { timeoutMs = 18000, stable = false } = {}) {
+  async function wait(signal, read, accept, { timeoutMs = 18000, stable = false, stableMs = 150, maxPollMs = 150 } = {}) {
     const deadline = Date.now() + timeoutMs;
-    let prior;
+    let prior, pollMs = 25;
     while (Date.now() < deadline) {
       const value = await call(signal, read);
       if (accept(value)) {
@@ -143,24 +214,59 @@ export function createPageBrowser(browser, metrics = createMetrics()) {
         if (!stable || encoded === prior) return value;
         prior = encoded;
       } else prior = undefined;
-      await call(signal, () => new Promise(resolve => setTimeout(resolve, 150)));
+      // Preserve the evidence window for two identical content samples. UI
+      // acknowledgements get a fast first recheck and back off on slow pages.
+      const delay = stable && prior !== undefined ? stableMs : pollMs;
+      await call(signal, () => new Promise(resolve => setTimeout(resolve, delay)));
+      pollMs = Math.min(maxPollMs, pollMs * 2);
     }
     throw sourceFailure("SOURCE_REQUEST_NOT_OBSERVED");
   }
-  async function click(tab, locator, signal, { snapshot = true } = {}) {
-    await metrics.measure("page.click", () => call(signal, () => locator.click({ timeoutMs: 2500 })));
+  async function click(tab, locator, signal, { snapshot = true, hitTest = false } = {}) {
+    const point = hitTest && typeof tab.ax?.click === "function" && typeof locator.evaluate === "function"
+      ? await call(signal, () => hitPoint(locator)) : null;
+    try {
+      await metrics.measure("page.click", () => call(signal, () =>
+        point ? tab.ax.click(point) : locator.click({ timeoutMs: 2500 })));
+    } catch (error) {
+      checkSignal(signal);
+      if (typeof error.code !== "string" && error.name === "TimeoutError") throw sourceFailure("SOURCE_REQUEST_NOT_OBSERVED");
+      throw error;
+    }
     if (snapshot) return metrics.measure("page.snapshot", () => call(signal, () => tab.playwright.domSnapshot()));
   }
-  async function authentication(tab, signal) {
-    // Only read rendered text and field presence, never any login input value.
-    return call(signal, () => readDom(tab.playwright, () => {
-      const fields = Array.from(document.querySelectorAll("input"));
-      const visible = e => e.getClientRects().length > 0 && getComputedStyle(e).visibility !== "hidden";
-      return fields.some(e => visible(e) && /手机号|验证码/.test(e.getAttribute("placeholder") ?? "")) ||
-        Array.from(document.querySelectorAll("button,a,div,span,p")).some(e => visible(e) && !e.children.length &&
-          ["登录", "去登录", "立即登录", "你还没有登录哦", "登录后可查看已有角色数据",
-            "需要先登录才能使用养成指南工具"].includes(e.innerText?.trim()));
-    }));
+  async function authentication(tab, signal, expectedPage) {
+    const state = await call(signal, () =>
+      readDom(tab.playwright, samplePageState, { login: true, expected: expectedPage }));
+    return state.loginVisible;
+  }
+  async function verifyPage(tab, url, signal) {
+    checkSignal(signal);
+    if (released || tab !== retained.get(url)) throw sourceFailure("SOURCE_DATA_INVALID");
+    const expected = new URL(url);
+    const state = await measure("page.bound-preflight", signal, () => readDom(tab.playwright, samplePageState,
+      { viewport: true, login: true, expected: expected.origin + expected.pathname }));
+    if (!state.matches) throw sourceFailure("SOURCE_DATA_INVALID");
+    if (state.restriction) throw sourceFailure(state.restriction);
+    if (!state.width || !state.height) throw sourceFailure("CLIENT_PAGE_UNAVAILABLE");
+    if (state.loginVisible) throw sourceFailure("AUTHENTICATION_REQUIRED");
+  }
+  async function readSource(plugin, query) {
+    try { return await plugin.read(query); }
+    catch (error) {
+      checkSignal(query.signal);
+      // A login overlay can replace a control in the middle of a DOM operation.
+      const inspect = error.code === "SOURCE_DATA_INVALID" || missedPageAction(error);
+      const tab = retained.get(plugin.url);
+      if (inspect && tab) {
+        const url = new URL(plugin.url);
+        let loginVisible = false;
+        try { loginVisible = await authentication(tab, query.signal, url.origin + url.pathname); }
+        catch { checkSignal(query.signal); }
+        if (loginVisible) throw sourceFailure("AUTHENTICATION_REQUIRED");
+      }
+      throw error;
+    }
   }
   async function authenticatedControl(tab, selector, signal) {
     return wait(signal, async () => {
@@ -206,12 +312,35 @@ export function createPageBrowser(browser, metrics = createMetrics()) {
       evidence: { surface, generation } };
   }
   async function release() {
+    released = true;
+    await Promise.all([...peers].map(peer => peer.close()));
     if (viewportLease) {
       await (await browser.capabilities.get("viewport")).reset();
       viewportLease = false;
     }
   }
+  async function openPeer(url, signal) {
+    checkSignal(signal);
+    if (boundTab || released) throw sourceFailure("CLIENT_PAGE_UNAVAILABLE");
+    const tab = await browser.tabs.new();
+    const ui = createPageBrowser(browser, metrics, tab);
+    let closing;
+    const peer = { tab, ui, close: () => closing ??= Promise.resolve().then(() => tab.close())
+      .finally(() => peers.delete(peer)) };
+    peers.add(peer);
+    try {
+      if (released) throw sourceFailure("CLIENT_PAGE_UNAVAILABLE");
+      checkSignal(signal);
+      await ui.navigate(tab, url, signal);
+      await call(signal, () => tab.markHandoff());
+      return peer;
+    } catch (error) {
+      await peer.close();
+      throw error;
+    }
+  }
   const measure = (operation, signal, action) => metrics.measure(operation, () => call(signal, action));
   return Object.freeze({ page: (url, signal) => measure("page.preflight", signal, () => page(url, signal)),
-    available, navigate, call, wait, click, authentication, authenticatedControl, identity, assertIdentity, record, release, measure });
+    available, navigate, call, wait, click, readSource, authentication, verifyPage, authenticatedControl, identity, assertIdentity,
+    record, openPeer, release, measure });
 }

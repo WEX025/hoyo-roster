@@ -1,17 +1,13 @@
-// Repository workflow entrypoint. Call only from an active client browser tool.
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+// Record foreground collection windows and the worker result.
 import { writeFile, appendFile } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-import { createRosterHost } from "./client_runtime.mjs";
+import { join } from "node:path";
 import { pumpSlice } from "./client_runner.mjs";
 
-const root = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
-const execute = promisify(execFile);
 const fixedProgress = events => events.filter(event =>
-  /^(?:PAGE_GAME_BEGIN|PAGE_COLLECTION)=(?:genshin|zzz)$/.test(event) ||
-  /^PAGE_SOURCE=(?:genshin|zzz):(?:identity|roster|detail)$/.test(event) ||
+  /^(?:PAGE_GAME_BEGIN|PAGE_COLLECTION)=(?:genshin|zzz|hsr)$/.test(event) ||
+  /^GAME_STATE=(?:genshin|zzz|hsr):(?:CHECKING_IDENTITY|COLLECTING|WAITING_LOGIN|COMPLETED|VERIFIED|NO_ROLES|FAILED|CANCELLED)$/.test(event) ||
+  /^COLLECTION_MODE=(?:PARALLEL|SERIAL)$/.test(event) ||
+  /^PAGE_SOURCE=(?:genshin|zzz|hsr):(?:identity|roster|detail)$/.test(event) ||
   /^PAGE_(?:PASS|DETAILS_DONE)=\d{1,5}$/.test(event) ||
   /^(?:TASK_STATUS|GAME_STATUS)=(?:PASS|FAIL)$/.test(event) ||
   /^COMMIT_STATE=(?:COMMITTED|UNCHANGED|NOT_COMMITTED)$/.test(event));
@@ -23,13 +19,17 @@ export async function recordCollection(host, task, directory, version, parallelG
   let seen = 0, sequence = 0, window = 0, busy = false, finishing;
   const log = join(directory, "events.jsonl"), md = join(directory, "steps.md");
   const append = row => appendFile(log, JSON.stringify(row) + "\n");
+  const appendMetrics = async () => {
+    const metrics = host.drainMetrics();
+    if (metrics.length) await appendFile(log, metrics.map(metric =>
+      JSON.stringify({ kind: "browser_metric", ...metric }) + "\n").join(""));
+  };
   const finish = () => finishing ??= (async () => {
     let result;
     try { result = await task.completion; }
     finally { await host.releasePageSettings(); }
     // Include any reports received during process closure, not only the last pump.
-    const records = host.drainMetrics().map(metric => ({ kind: "browser_metric", ...metric }));
-    for (const record of records) await append(record);
+    await appendMetrics();
     const closed_at = new Date().toISOString();
     await writeFile(join(directory, "result.json"), JSON.stringify({ ...result, started_at,
       closed_at, source_sha: version.source_sha, parallelGames }, null, 2) + "\n", { flag: "wx", mode: 0o600 });
@@ -47,6 +47,7 @@ export async function recordCollection(host, task, directory, version, parallelG
   }
   return {
     host,
+    gameStates: () => task.status().gameStates,
     async advance(options = {}) {
       if (busy) throw new Error("CLIENT_PROTOCOL_ERROR");
       busy = true;
@@ -59,7 +60,7 @@ export async function recordCollection(host, task, directory, version, parallelG
           },
           onStep: async ({ started, duration_ms, status }) => {
             const events = status.events.slice(seen); seen = status.events.length;
-            for (const metric of host.drainMetrics()) await append({ kind: "browser_metric", ...metric });
+            await appendMetrics();
             const row = { kind: "pump", id: ++sequence, window,
               start_at: new Date(performance.timeOrigin + started).toISOString(),
               end_at: new Date().toISOString(), duration_ms, events };
@@ -69,7 +70,7 @@ export async function recordCollection(host, task, directory, version, parallelG
           } });
         if (status.done) await finish();
         return { done: status.done, code: status.code, errorCode: status.errorCode,
-          question: status.question, window, progress: fixedProgress(status.events.slice(previous)).slice(-6) };
+          question: status.question, gameStates: status.gameStates, window, progress: fixedProgress(status.events.slice(previous)).slice(-6) };
       } catch (error) {
         task.cancel();
         try { await finish(); } catch { /* Original failure remains authoritative. */ }
@@ -78,22 +79,4 @@ export async function recordCollection(host, task, directory, version, parallelG
     },
     async cancel() { task.cancel(); return finish(); },
   };
-}
-
-export async function startTimedCollection(browser, { python, directory, runtimeRoot, parallelGames = true }) {
-  if (typeof python !== "string" || !directory || !runtimeRoot || typeof parallelGames !== "boolean") {
-    throw new Error("INVALID_COLLECTION_OPTIONS");
-  }
-  directory = resolve(directory);
-  let version;
-  try {
-    const { stdout } = await execute(python, [join(root, "tools/verify_installation.py"),
-      "--prepare-run", directory], { cwd: root, timeout: 30000, maxBuffer: 16384 });
-    version = JSON.parse(stdout);
-    if (!version.source_worktree_clean || !version.installation_matches_source || !version.source_sha) throw new Error();
-  } catch { throw new Error("COLLECTION_PREFLIGHT_FAILED"); }
-  const host = createRosterHost(browser);
-  const task = host.startTask({ python, cwd: root, game: "all", operation: "sync",
-    parallelGames, storageRoot: join(directory, "results"), runtimeRoot: resolve(runtimeRoot) });
-  return recordCollection(host, task, directory, version, parallelGames);
 }
