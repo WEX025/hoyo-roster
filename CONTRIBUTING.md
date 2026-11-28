@@ -1,6 +1,6 @@
 # 开发与反馈
 
-先读 [AGENTS.md](AGENTS.md) 和[四模块工作流](docs/workflow.md)。Python 3.12 包保存数据与运行游戏逻辑；client_runtime.mjs 在 AI 客户端装配各游戏读源插件，client_host.mjs 借用同一个内置浏览器。不得新增独立登录浏览器或认证材料搬运；公共宿主和 DOM 层不导入游戏实现。
+项目范围与按任务阅读入口见 [AGENTS.md](AGENTS.md)。在 Python 3.12 环境中安装开发依赖，并按改动范围选择检查。
 
     python -m pip install -e '.[dev]'
     python -m pytest -q

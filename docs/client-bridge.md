@@ -30,6 +30,8 @@
 
 私有管道使用单行 UTF-8 JSON，帧上限 16 MiB。请求包含 `version`、递增 `id`、`method`、`session` 和 `params`。首次 `session.attach` 的会话标识为 null，之后请求和响应绑定同一随机会话。响应包含 `version`、`id`、`session`、`result` 和 `error`。成功时 `error` 为 null，失败时 `result` 为 null。不同游戏的响应可乱序并按 ID 交付。
 
+`--client-stdio` 由低层宿主在启动工作进程时传入，通过私有管道运行。普通终端使用公开命令检查安装或工作流状态。
+
 `session.attach` 返回 `browser` 和 `source_reader`。可选的 `page_round_reader: true` 声明星铁支持 `page:round`。每款游戏通过 `source.check` 检查本次操作所需的页面来源。发现其他游戏同时拥有可用身份且无需登录时，可继续并行读取。
 
 `source.read` 支持 `page:identity`、`page:roster`、`page:detail` 和并行星铁的 `page:round`。`page:round` 合并本轮身份和拥有名单读取。登录失效复核使用带当前 `generation` 及 `recheck: true` 的 `page:identity`。换代后宿主拒绝过期请求。
