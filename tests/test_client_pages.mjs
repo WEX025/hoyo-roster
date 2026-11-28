@@ -195,7 +195,7 @@ for (const visibility of ["native", "layout", "zero-size", "horizontal"]) test(
       throw new Error("stop before load");
     },
   } });
-  const query = { params: profile, body: null, signal: new AbortController().signal, generation: 1 };
+  const query = { params: profile, signal: new AbortController().signal, generation: 1 };
   await source.read({ ...query, source: "page:identity", params: {} });
   const bind = await source.readPeerRoster(query);
   assert.ok(bind({ rosterEvidence: () => ({ generation: 1, owned: new Map([[entry.name, entry]]) }) }));
@@ -251,7 +251,7 @@ test("a combined round observes the primary role before its roster and can overl
     } else if (!primary) await rosterStart;
     return { json: JSON.stringify(query.source === "page:identity" ? profile : roster), evidence: { generation: 1 } };
   } }), { count: 2, size: 8, perCharacter: true });
-  const round = params => lanes.read({ source: "page:round", parallelPages: true, body: null, params,
+  const round = params => lanes.read({ source: "page:round", parallelPages: true, params,
     generation: 1, signal: new AbortController().signal });
   const result = await round({});
   assert.deepEqual(JSON.parse(result.json), { profile, roster: { ...roster, detail_batch_limit: 16 } });
@@ -323,7 +323,7 @@ test("a newly opened page may prove its own role during its fresh roster read", 
         return { identity, result: record(roster) };
       },
     }), { count: 2, size: 8 });
-    const query = { params: {}, body: null, parallelPages: true, generation: 1, signal: new AbortController().signal };
+    const query = { params: {}, parallelPages: true, generation: 1, signal: new AbortController().signal };
     await lanes.read({ ...query, source: "page:identity" });
     const result = lanes.read({ ...query, source: "page:roster", params: { uid: profile.uid, region: profile.region } });
     if (mismatch) {
@@ -370,7 +370,7 @@ test("batched detail pages join a running request after account and roster verif
       },
     }), { count: 2, size: 2, deferBatchPeers: true });
     const params = { uid: profile.uid, region: profile.region };
-    const query = { body: null, parallelPages: true, generation: 1, signal: new AbortController().signal };
+    const query = { parallelPages: true, generation: 1, signal: new AbortController().signal };
     await lanes.read({ ...query, source: "page:identity", params: {} });
     const roster = await lanes.read({ ...query, source: "page:roster", params });
     assert.equal(JSON.parse(roster.json).detail_batch_limit, names.length);
@@ -525,7 +525,7 @@ test("a roster filter timeout preserves earlier observations and lets a peer pro
       return record(roster);
     },
   }), { count: 3, size: 8, perCharacter: true });
-  const query = { source: "page:round", params: {}, body: null,
+  const query = { source: "page:round", params: {},
     parallelPages: true, signal: new AbortController().signal, generation: 1 };
   const result = JSON.parse((await lanes.read(query)).json);
   assert.deepEqual(readPaths, [[1, [1]], [2, [2]]]);
@@ -600,7 +600,7 @@ test("Star Rail checks a delayed filter click and only restarts work that was mi
       record: (_game, _url, _surface, value) => ({ json: JSON.stringify(value) }),
     };
     const source = createHsrPageSource(ui), signal = new AbortController().signal;
-    const query = { params: { uid: role.uid, region: role.region }, body: null, signal, generation: 1 };
+    const query = { params: { uid: role.uid, region: role.region }, signal, generation: 1 };
     await source.read({ ...query, source: "page:identity", params: {} });
     if (scenario === "peer") {
       const assigned = [];
@@ -759,7 +759,7 @@ test("ZZZ retries only an explicit official error once, preserving the same page
         return { uid: "123456789", nickname: "Synthetic", region: "Synthetic region" };
       }, click: async (selected, target) => { assert.equal(selected, tab); assert.equal(target.text, "重试"); clicks++; if (scenario === "recover") failed = false; },
       wait: async (_signal, read, accept) => assert.ok(accept(await read())), record: (...args) => args };
-    const read = createZzzPageSource(ui).read({ source: "page:identity", params: {}, body: null,
+    const read = createZzzPageSource(ui).read({ source: "page:identity", params: {},
       signal: new AbortController().signal, generation: 0 });
     if (scenario === "recover") assert.equal((await read)[3].nickname, "Synthetic");
     else await assert.rejects(read, { code: scenario === "auth" ? "AUTHENTICATION_REQUIRED" : "SOURCE_REQUEST_NOT_OBSERVED" });

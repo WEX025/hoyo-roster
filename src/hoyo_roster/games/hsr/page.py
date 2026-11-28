@@ -3,7 +3,8 @@
 import re
 
 from hoyo_roster.errors import SourceDataInvalid
-from hoyo_roster.page_snapshot import text
+from hoyo_roster.page_source import PageSource
+from hoyo_roster.page_snapshot import run_page_game, text
 
 PAGE = "https://act.mihoyo.com/sr/event/cultivation-tool/index.html"
 PATHS = {"毁灭", "巡猎", "智识", "同谐", "虚无", "存护", "丰饶", "记忆", "欢愉"}
@@ -122,3 +123,21 @@ def normalize(raw, *, stored=False):
             "panel": panel_values(equipment["panel"]),
         },
     }
+
+
+async def run(args, session, progress):
+    return await run_page_game(
+        args,
+        session,
+        progress=progress,
+        game="hsr",
+        batch_size=48 if session.parallel else 12,
+        normalize=normalize,
+        source=PageSource(
+            session,
+            "hsr",
+            PAGE,
+            "current-cultivation",
+            fragments=("", "/tools/suggestion", "/tools/calculation"),
+        ),
+    )

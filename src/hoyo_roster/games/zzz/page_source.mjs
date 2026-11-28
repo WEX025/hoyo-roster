@@ -1,5 +1,4 @@
-import { missedPageAction, pagePanelLimits, pageSourceNames, readDom } from "../../client_page.mjs";
-import { sourceFailure } from "../../client_network.mjs";
+import { missedPageAction, pagePanelLimits, pageSourceNames, readDom, sourceFailure } from "../../client_page.mjs";
 
 export const PAGE = "https://act.mihoyo.com/zzz/gt/character-builder-h/index.html#/";
 export const sourceNames = pageSourceNames;
@@ -72,8 +71,8 @@ export function createZzzPageSource(ui, { portraits = new Map(), ownsCache = tru
         name: e.querySelector(".gt-card__info-outside")?.textContent?.trim(), text: e.innerText?.trim(),
       }))), rows => rows.length > 0 && rows.every(r => r.name && /^(?:Lv\.[1-9][0-9]*|-)\s/.test(r.text ?? "")), { stable: true }));
   }
-  async function read({ source, params, body, signal, generation, recheck = false, peerRoster = false }) {
-    if (body !== null || !params || typeof params !== "object" || Array.isArray(params)) throw sourceFailure("CLIENT_PROTOCOL_ERROR");
+  async function read({ source, params, signal, generation, recheck = false, peerRoster = false }) {
+    if (!params || typeof params !== "object" || Array.isArray(params)) throw sourceFailure("CLIENT_PROTOCOL_ERROR");
     let tab = await ui.page(PAGE, signal);
     if (source === "page:identity") {
       roster = null; epoch = null;

@@ -57,7 +57,7 @@ def ensure_dependencies(directory: Path, repository: Path | None, artifact: str 
             timeout=180,
         )
         importlib.invalidate_caches()
-        for name in ("portalocker", "platformdirs", "jsonschema"):
+        for name in ("portalocker", "platformdirs"):
             importlib.import_module(name)
     except (WorkspaceError, ImportError):
         raise WorkspaceError("WORKFLOW_ENVIRONMENT_INSTALL_FAILED") from None

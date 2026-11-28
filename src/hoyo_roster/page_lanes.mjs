@@ -1,5 +1,4 @@
-import { sourceFailure } from "./client_network.mjs";
-import { missedPageAction, pageRoundSource } from "./client_page.mjs";
+import { sourceFailure, missedPageAction, pageRoundSource } from "./client_page.mjs";
 
 async function together(signal, work) {
   const controller = new AbortController();
@@ -385,7 +384,7 @@ export function createPageLanes(ui, create, {
 
   async function readRound(query) {
     const params = query.params;
-    if (!perCharacter || query.body !== null || !params || Array.isArray(params) || typeof params !== "object" ||
+    if (!perCharacter || !params || Array.isArray(params) || typeof params !== "object" ||
         !["", "region,uid"].includes(Object.keys(params).sort().join(","))) throw sourceFailure("CLIENT_PROTOCOL_ERROR");
     const { preparation } = await readIdentity({ ...query, source: "page:identity", params: {} }, async (identity, signal) => {
       const profile = JSON.parse(identity.json);

@@ -3,7 +3,6 @@
 from dataclasses import dataclass, field
 
 PAGE_GAMES = ("genshin", "zzz", "hsr")
-API_GAMES = ("genshin", "zzz")
 
 
 @dataclass(frozen=True, slots=True, repr=False)

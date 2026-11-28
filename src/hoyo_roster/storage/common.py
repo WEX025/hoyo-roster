@@ -8,9 +8,8 @@ import os
 import shutil
 import stat
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping
 from pathlib import Path
-from typing import NoReturn
 from .. import platform_io as io
 
 SHA256_PATTERN = r"^[0-9a-f]{64}$"
@@ -19,17 +18,6 @@ PRIVATE_MODE = 0o700
 
 class MetadataError(ValueError):
     """Mutation metadata or an owned filesystem path was invalid."""
-
-
-def raise_as(
-    error_type: type[Exception],
-    message: str,
-    cause: BaseException | None = None,
-) -> NoReturn:
-    error = error_type(message)
-    if cause is None:
-        raise error
-    raise error from cause
 
 
 def _strict_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -64,12 +52,7 @@ class AtomicWriteError(OSError):
     replaced = True
 
 
-def atomic_write_metadata(
-    path: Path,
-    value: Mapping[str, object],
-    *,
-    before_replace: Callable[[Path], None] | None = None,
-) -> None:
+def atomic_write_metadata(path: Path, value: Mapping[str, object]) -> None:
     temporary = path.parent / f".{path.name}.{uuid.uuid4()}.tmp"
     descriptor: int | None = None
     replaced = False
@@ -83,8 +66,6 @@ def atomic_write_metadata(
             stream.write(payload)
             stream.flush()
             io.sync_file(stream.fileno())
-        if before_replace is not None:
-            before_replace(temporary)
         io.replace(temporary, path)
         replaced = True
         io.sync_directory(path.parent)
@@ -106,17 +87,6 @@ def require_real_directory(path: Path) -> os.stat_result:
         raise MetadataError("directory was unavailable") from error
     if io.is_redirect(metadata) or not stat.S_ISDIR(metadata.st_mode):
         raise MetadataError("path was not a real directory")
-    return metadata
-
-
-def require_regular_file(path: Path) -> os.stat_result:
-    try:
-        io.check_components(path)
-        metadata = path.lstat()
-    except (OSError, io.UnsafePath) as error:
-        raise MetadataError("file was unavailable") from error
-    if io.is_redirect(metadata) or not stat.S_ISREG(metadata.st_mode):
-        raise MetadataError("path was not a regular file")
     return metadata
 
 
@@ -182,30 +152,6 @@ def tree_digest(path: Path) -> str:
 
     visit(path)
     return digest.hexdigest()
-
-
-def files_digest(root: Path, paths: Sequence[Path]) -> str:
-    digest = hashlib.sha256()
-    for relative in paths:
-        if relative.is_absolute() or not relative.parts or ".." in relative.parts:
-            raise MetadataError("contract path was invalid")
-        path = root / relative
-        require_regular_file(path)
-        digest.update(relative.as_posix().encode("utf-8"))
-        digest.update(b"\0")
-        try:
-            digest.update(path.read_bytes())
-        except OSError as error:
-            raise MetadataError("contract file could not be read") from error
-        digest.update(b"\0")
-    return digest.hexdigest()
-
-
-def copy_regular_file(source: Path, destination: Path) -> None:
-    require_regular_file(source)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(source, destination, follow_symlinks=False)
-    require_regular_file(destination)
 
 
 def remove_owned_tree(path: Path) -> None:

@@ -5,17 +5,17 @@ import importlib
 
 from .auth import SessionService, ParallelRecoveryRequired
 from .client import ClientSession
-from .errors import OperationError, ClientBrowserRequired
-from .user_workspace import WorkspaceError, direct_configuration
+from .errors import OperationError, ClientBrowserRequired, WorkspaceError
+from .user_workspace import direct_configuration
 from .game_runtime import GameResult, stops_account
 from .progress import GameProgress
-from .models import API_GAMES, PAGE_GAMES
+from .models import PAGE_GAMES
 
 
 async def execute_game(args, session, progress):
     game = progress.game
     progress.update("CHECKING_IDENTITY")
-    module = importlib.import_module("hoyo_roster.games." + game + ".entry")
+    module = importlib.import_module("hoyo_roster.games." + game + ".page")
     try:
         result = await module.run(args, session, progress)
     except OperationError as error:
@@ -30,10 +30,9 @@ async def execute_game(args, session, progress):
         result = GameResult(
             game, "FAIL", error_code=str(error), stop_account=stops_account(error, str(error))
         )
-    if result.status == "PASS":
-        state = "VERIFIED" if args.operation == "discover" else "COMPLETED"
-    else:
-        state = "FAILED" if result.failed else "NO_ROLES"
+    state = (
+        "FAILED" if result.failed else ("VERIFIED" if args.operation == "discover" else "COMPLETED")
+    )
     progress.update(state)
     return result
 
@@ -101,17 +100,13 @@ async def run_task(args, client=None):
     if args.operation not in {"sync", "discover", "login"}:
         raise WorkspaceError("ARGUMENTS_INVALID")
     all_games = args.game in {None, "all"}
-    games = API_GAMES if all_games else (args.game,)
+    games = PAGE_GAMES if all_games else (args.game,)
     if args.uid is not None and args.game is None:
         raise WorkspaceError("GAME_REQUIRED")
     if args.uid is not None and len(games) != 1:
         raise WorkspaceError("ARGUMENTS_INVALID")
     if args.uid is not None:
         direct_configuration(args.game, args.uid, storage_root=args.storage_root)
-    if args.run_id is not None:
-        raise WorkspaceError("UNEXPECTED_CANDIDATE_RUN_ID")
-    if args.generation is not None:
-        raise WorkspaceError("UNEXPECTED_GENERATION")
     if client is None:
         raise ClientBrowserRequired()
     if not isinstance(client, ClientSession):
@@ -141,18 +136,14 @@ async def run_task(args, client=None):
     results = []
     try:
         async with SessionService(client, args.runtime_root) as session:
-            if getattr(args, "_collection_checkpoint", None) is not None and not client.page_reader:
-                raise WorkspaceError("WORKFLOW_PAGE_READER_REQUIRED")
             if args.operation == "login":
                 await session.recover()
                 print("LOGIN_STATUS=USER_CONFIRMED", flush=True)
                 return 0
-            if all_games and client.page_reader:
-                games = PAGE_GAMES
             progress = {game: GameProgress(game) for game in games}
             if (
                 getattr(args, "parallel_games", True)
-                and session.client.page_reader
+                and session.client.source_reader
                 and len(games) > 1
             ):
                 if args.operation == "sync":
@@ -184,6 +175,4 @@ async def run_task(args, client=None):
         and any(r.status == "PASS" for r in results)
     )
     print("TASK_STATUS=" + ("PASS" if success else "FAIL"), flush=True)
-    if results and all(r.status == "NO_ROLES" for r in results):
-        print("ERROR_CODE=NO_OWNED_ROLES\nCOLLECTION_STATUS=NOT_COLLECTED", flush=True)
     return 0 if success else 1

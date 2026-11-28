@@ -8,11 +8,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests import candidate_policy_for
 from hoyo_roster import paths, platform_io as io
-from hoyo_roster.cli import build_parser, select_configuration
-from hoyo_roster.storage.common import tree_digest
-from hoyo_roster.user_workspace import LocalSnapshotStore, WorkspaceError, direct_configuration
+from hoyo_roster.errors import WorkspaceError
+from hoyo_roster.models import OwnedRole
+from hoyo_roster.page_snapshot import PageSnapshotStore
+from hoyo_roster.user_workspace import direct_configuration
 
 UID = "123456789"
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,6 +34,11 @@ def checkout(tmp_path):
     (root / "data/.gitkeep").touch()
     (root / ".gitignore").write_text((ROOT / ".gitignore").read_text())
     return root
+
+
+def page_store(game, uid, root=None):
+    role = OwnedRole(game, uid, "Synthetic region")
+    return PageSnapshotStore(direct_configuration(game, uid, storage_root=root), role, None)
 
 
 def installed_metadata(monkeypatch, root):
@@ -65,9 +70,7 @@ def test_defaults_are_anchored_to_verified_project(
     if cwd_kind == "other":
         git(cwd, "init", "-q")
     monkeypatch.chdir(cwd)
-    config, _, _ = select_configuration(
-        build_parser().parse_args(["--game", "genshin", "--uid", UID])
-    )
+    config = direct_configuration("genshin", UID)
     assert config.storage_root == checkout / "data"
 
 
@@ -101,24 +104,15 @@ def test_no_verified_source_falls_back_to_user_directory(checkout, monkeypatch, 
     assert paths.default_storage_root().expanduser() == paths.default_private_root() / "results"
 
 
-def test_explicit_results_and_shared_runtime_roots(checkout, tmp_path, monkeypatch, source):
+def test_explicit_results_and_shared_runtime_roots(checkout, tmp_path, monkeypatch):
     from hoyo_roster.auth import runtime_scope
 
     monkeypatch.setattr(paths, "project_repository", lambda: checkout)
-    stores = [
-        LocalSnapshotStore(
-            source,
-            direct_configuration(game, uid),
-            game,
-            candidate_policy=candidate_policy_for(game),
-        )
-        for game in ("genshin", "zzz")
-        for uid in (UID, "987654321")
-    ]
+    stores = [page_store(game, uid) for game in ("genshin", "zzz") for uid in (UID, "987654321")]
     assert len({store.root for store in stores}) == 4
     assert not paths.default_private_root().exists()
     for store in stores:
-        assert store.root.is_relative_to(io.filesystem_path(checkout / "data/game-results-v3"))
+        assert store.root.is_relative_to(io.filesystem_path(checkout / "data/page-observations-v1"))
         assert io.private(store.root)
     shared = runtime_scope(tmp_path / "auth")
     assert shared == runtime_scope(tmp_path / "auth")
@@ -140,7 +134,7 @@ def test_explicit_results_and_shared_runtime_roots(checkout, tmp_path, monkeypat
         "auth-symlink",
     ],
 )
-def test_unsafe_or_relative_roots_are_rejected(checkout, tmp_path, monkeypatch, source, kind):
+def test_unsafe_or_relative_roots_are_rejected(checkout, tmp_path, monkeypatch, kind):
     monkeypatch.setattr(paths, "project_repository", lambda: checkout)
     result = checkout / "data"
     auth = tmp_path / "auth"
@@ -177,48 +171,13 @@ def test_unsafe_or_relative_roots_are_rejected(checkout, tmp_path, monkeypatch, 
             from hoyo_roster.auth import runtime_scope
 
             runtime_scope(auth)
-        config = direct_configuration("genshin", UID, storage_root=result)
-        LocalSnapshotStore(
-            source, config, "genshin", candidate_policy=candidate_policy_for("genshin")
-        )
+        page_store("genshin", UID, result)
 
 
-def test_old_data_and_profile_are_preserved_without_migration(
-    checkout, tmp_path, monkeypatch, source
-):
-    from hoyo_roster.auth import runtime_scope
-    from hoyo_roster.storage.common import secure_private_directory
-
-    old = secure_private_directory(tmp_path / "auth/users/legacy/genshin")
-    (old / "synthetic-state").write_text("synthetic")
-    before = tree_digest(old)
-    monkeypatch.setattr(paths, "project_repository", lambda: checkout)
-    store = LocalSnapshotStore(
-        source,
-        direct_configuration("genshin", UID),
-        "genshin",
-        candidate_policy=candidate_policy_for("genshin"),
-    )
-    assert store.current() is None
-    runtime_scope(tmp_path / "auth")
-    with store.locked():
-        store.prepare()
-    assert tree_digest(old) == before
-    assert not (store.root / "browser-profile").exists()
-
-
-def test_result_locks_are_independent_of_other_destinations(tmp_path, source):
-    stores = [
-        LocalSnapshotStore(
-            source,
-            direct_configuration("genshin", UID, storage_root=tmp_path / name),
-            "genshin",
-            candidate_policy=candidate_policy_for("genshin"),
-        )
-        for name in ("a", "b")
-    ]
+def test_result_locks_are_independent_of_other_destinations(tmp_path):
+    stores = [page_store("genshin", UID, tmp_path / name) for name in ("a", "b")]
     with stores[0].locked(), stores[1].locked():
-        assert all(store._locked for store in stores)
+        assert all((store.user_root / "workspace.lock").is_file() for store in stores)
 
 
 def test_local_git_check_rejects_forced_and_already_tracked_paths_without_reading(checkout):
@@ -252,35 +211,3 @@ def test_local_git_check_rejects_forced_and_already_tracked_paths_without_readin
         ).returncode
         == 1
     )
-
-
-def test_cli_reports_current_json_location(checkout, monkeypatch, local_tool, capsys):
-    monkeypatch.setattr(paths, "project_repository", lambda: checkout)
-    assert local_tool.main(["--game", "zzz", "--uid", UID, "--operation", "init"]) == 0
-    output = capsys.readouterr().out
-    current = next(
-        line.removeprefix("CURRENT_RESULT=")
-        for line in output.splitlines()
-        if line.startswith("CURRENT_RESULT=")
-    )
-    assert io.filesystem_path(Path(current)).is_relative_to(io.filesystem_path(checkout / "data"))
-    assert (Path(current) / "roster.json").is_file()
-    assert (Path(current) / "bangboos.json").is_file()
-    assert UID not in output
-
-
-def test_misplaced_legacy_profile_is_rejected_and_preserved(checkout, monkeypatch, source):
-    monkeypatch.setattr(paths, "project_repository", lambda: checkout)
-    config = direct_configuration("genshin", UID)
-    store = LocalSnapshotStore(
-        source, config, "genshin", candidate_policy=candidate_policy_for("genshin")
-    )
-    misplaced = store.root / "browser-profile"
-    io.mkdir_private(misplaced)
-    (misplaced / "synthetic-state").write_text("synthetic")
-    before = tree_digest(store.root)
-    with pytest.raises(WorkspaceError, match="AUTH_STATE_IN_RESULT_DIRECTORY"):
-        LocalSnapshotStore(
-            source, config, "genshin", candidate_policy=candidate_policy_for("genshin")
-        )
-    assert tree_digest(store.root) == before

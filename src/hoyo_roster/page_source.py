@@ -1,4 +1,4 @@
-"""Honest rendered-page observations; these are never API response envelopes."""
+"""Read and validate observations from registered official pages."""
 
 from urllib.parse import urlsplit
 import json
@@ -52,7 +52,6 @@ class PageSource:
                     "source": "page:" + operation,
                     **({"recheck": True} if recheck else {}),
                     "params": params or {},
-                    "body": None,
                 },
                 generation=generation,
             )

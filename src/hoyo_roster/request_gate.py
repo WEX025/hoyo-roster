@@ -44,8 +44,8 @@ class RequestGate:
             or not math.isfinite(next_at)
         ):
             raise ConfigurationError("Request state invalid")
-        # The persisted deadline always protects older clients, a new process,
-        # and API reads. Only this live owner can use its previous page reservation.
+        # A new process or an identity recheck uses the persisted deadline.
+        # Only this live owner can use its previous page reservation.
         if (
             self.cross_game_interval_ms in (1000, 1500)
             and requested_min_interval == 2

@@ -75,16 +75,14 @@ class PagePort(FakePort):
 
     async def exchange(self, message):
         method, params = message["method"], message["params"]
-        if method not in {"session.attach", "source.check", "source.read"}:
+        if method not in {"session.attach", "source.read"}:
             return await super().exchange(message)
         self.calls.append(message)
         error = None
         if method == "session.attach":
-            result = {"browser": "client-built-in", "source_reader": True, "page_reader": True}
+            result = {"browser": "client-built-in", "source_reader": self.source_reader}
             if self.combined_rounds:
                 result["page_round_reader"] = True
-        elif method == "source.check":
-            result = {"available": [s for s in params["sources"] if s.startswith("page:")]}
         else:
             game, source = params["game"], params["source"]
             error = self.source_error(game, source)

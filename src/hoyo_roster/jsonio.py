@@ -3,21 +3,13 @@
 from __future__ import annotations
 
 import json
-import os
-from . import platform_io as io
-import stat
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from decimal import Decimal
-from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 
 class StrictJsonError(ValueError):
     """Raised for JSON that is unsafe or outside the canonical encoding."""
-
-
-def atomic_temporary_prefix(target_name: str) -> str:
-    return f".{target_name}."
 
 
 def _reject_constant(value: str) -> None:
@@ -31,97 +23,6 @@ def _reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
             raise StrictJsonError(f"duplicate JSON key: {key!r}")
         result[key] = value
     return result
-
-
-def require_regular_file(path: Path) -> os.stat_result:
-    try:
-        io.check_components(path)
-    except io.UnsafePath:
-        raise StrictJsonError("unsafe JSON path") from None
-    metadata = path.lstat()
-    if io.is_redirect(metadata) or not stat.S_ISREG(metadata.st_mode):
-        raise StrictJsonError(f"expected a regular file: {path.name}")
-    return metadata
-
-
-def require_real_directory(path: Path) -> os.stat_result:
-    try:
-        io.check_components(path)
-    except io.UnsafePath:
-        raise StrictJsonError("unsafe JSON path") from None
-    metadata = path.lstat()
-    if io.is_redirect(metadata) or not stat.S_ISDIR(metadata.st_mode):
-        raise StrictJsonError(f"expected a real directory: {path.name}")
-    return metadata
-
-
-def require_real_path_chain(
-    trusted_root: Path,
-    relative_path: Path,
-    *,
-    final_kind: Literal["directory", "regular_file"],
-) -> Path:
-    """Validate a trusted relative path component-by-component without following links."""
-
-    try:
-        io.check_components(trusted_root)
-        root_metadata = trusted_root.lstat()
-    except (OSError, io.UnsafePath) as error:
-        raise StrictJsonError("trusted root inspection failed") from error
-    if io.is_redirect(root_metadata) or not stat.S_ISDIR(root_metadata.st_mode):
-        raise StrictJsonError("trusted root must be a real directory")
-
-    parts = relative_path.parts
-    if relative_path.is_absolute() or not parts or any(part in {"", ".", ".."} for part in parts):
-        raise StrictJsonError("trusted relative path was invalid")
-    if final_kind not in {"directory", "regular_file"}:
-        raise StrictJsonError("trusted path final kind was invalid")
-
-    current = trusted_root
-    for index, component in enumerate(parts):
-        current = current / component
-        try:
-            metadata = current.lstat()
-        except OSError as error:
-            raise StrictJsonError("trusted path inspection failed") from error
-        is_final = index == len(parts) - 1
-        if not is_final:
-            if io.is_redirect(metadata) or not stat.S_ISDIR(metadata.st_mode):
-                raise StrictJsonError(
-                    "trusted path directory path component was not a real directory"
-                )
-            continue
-        if final_kind == "directory":
-            if io.is_redirect(metadata) or not stat.S_ISDIR(metadata.st_mode):
-                raise StrictJsonError("trusted path target was not a real directory")
-        elif io.is_redirect(metadata) or not stat.S_ISREG(metadata.st_mode):
-            raise StrictJsonError("trusted path target was not a regular file")
-
-    try:
-        resolved_root = trusted_root.resolve(strict=True)
-        resolved_target = current.resolve(strict=True)
-    except OSError as error:
-        raise StrictJsonError("trusted path resolution failed") from error
-    if resolved_target == resolved_root or not resolved_target.is_relative_to(resolved_root):
-        raise StrictJsonError("trusted path escaped its root")
-    return resolved_target
-
-
-def load_json(path: Path) -> Any:
-    require_regular_file(path)
-    try:
-        text = path.read_bytes().decode("utf-8")
-    except UnicodeDecodeError as error:
-        raise StrictJsonError(f"JSON is not UTF-8: {path.name}") from error
-    try:
-        return json.loads(
-            text,
-            object_pairs_hook=_reject_duplicates,
-            parse_constant=_reject_constant,
-            parse_float=Decimal,
-        )
-    except json.JSONDecodeError as error:
-        raise StrictJsonError(f"invalid JSON: {path.name}") from error
 
 
 def _decimal_json_token(value: Decimal) -> str:
@@ -233,56 +134,6 @@ def _strict_json_bytes(
     if trailing_newline:
         text += "\n"
     return text.encode("utf-8")
-
-
-def canonical_json_bytes(value: Any) -> bytes:
-    return _strict_json_bytes(
-        value,
-        indent=2,
-        sort_keys=False,
-        trailing_newline=True,
-    )
-
-
-def canonical_compact_json_bytes(
-    value: Any,
-    *,
-    sort_keys: bool = False,
-) -> bytes:
-    return _strict_json_bytes(
-        value,
-        indent=None,
-        sort_keys=sort_keys,
-        trailing_newline=False,
-    )
-
-
-def atomic_write_json(
-    path: Path,
-    value: Any,
-    *,
-    mode: int = 0o600,
-    before_replace: Callable[[Path], None] | None = None,
-) -> None:
-    if mode != 0o600:
-        raise ValueError("private JSON files require owner-only mode")
-    data = canonical_json_bytes(value)
-    require_real_directory(path.parent)
-    descriptor, temporary = io.temporary_file(path, atomic_temporary_prefix(path.name))
-    try:
-        with os.fdopen(descriptor, "wb") as output:
-            output.write(data)
-            output.flush()
-            io.sync_file(output.fileno())
-        if before_replace is not None:
-            before_replace(temporary)
-        io.replace(temporary, path)
-        io.sync_directory(path.parent)
-    except BaseException:
-        try:
-            temporary.unlink(missing_ok=True)
-        finally:
-            raise
 
 
 def loads_json(value: str) -> Any:

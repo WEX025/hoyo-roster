@@ -30,7 +30,7 @@ async function selectPython(selected) {
 
 async function ensureDependencies(python, options, directory) {
   try {
-    await execute(python, ["-I", "-c", "import portalocker,platformdirs,jsonschema"], { timeout: 10000 });
+    await execute(python, ["-I", "-c", "import portalocker,platformdirs"], { timeout: 10000 });
     return;
   } catch { /* A bare interpreter may bootstrap from the selected public package. */ }
   if (options.repairInstallation === false) throw failure("WORKFLOW_DEPENDENCIES_REQUIRED");

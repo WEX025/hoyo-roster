@@ -55,10 +55,5 @@ def native_symlink_capability(monkeypatch):
 
 
 @pytest.fixture
-def source():
-    return cli.CONTRACT_ROOT
-
-
-@pytest.fixture
 def local_tool():
     return cli

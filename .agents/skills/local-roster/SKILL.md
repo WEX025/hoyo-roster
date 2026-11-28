@@ -20,7 +20,7 @@ Windows worker scheduling uses the package's IOCP pipe loop through `platform_io
 | CONTINUE | Immediately call the same `advance` in the next active call; do not run separate analysis commands |
 | ATTACH_BROWSER | Obtain the current supported browser object and pass it to `advance` |
 | CONFIRM_LOGIN | Ask the login question below, preserving the exact opaque `question.attempt` |
-| DONE | Report the automatically generated report and actual partial counts; inspect no unrelated result directories |
+| DONE | Report the generated report and actual partial counts. The snapshots are under this run's `results/page-observations-v1/` |
 | STOP | Report the fixed error/cancellation; do not claim success or blindly retry |
 
 ## Login wait
@@ -35,4 +35,4 @@ After a client process interruption, obtain a fresh supported browser object, im
 
 Automatic report stages resume offline. Explicit `workflow.retry()` is limited to recoverable failures or a user-resumed cancellation; identity, risk-control and checkpoint failures cannot be blindly retried. Tool failure while the object is still available requires `await workflow.cancel()` in an active call. Use `workflow.status()` for fixed progress. A source or pipeline failure is never successful collection.
 
-Results remain OFFICIAL_PAGE / PARTIAL, including actual unsupported rows. Genshin excludes artifacts and full stat panels. Star Rail uses the official cultivation page and saves only the current fields it renders. Full API collection, other clients/platforms and restart retention need their own acceptance evidence. For standalone login or ordinary low-level operations read [client bridge](../../../docs/client-bridge.md); for offline maintenance read [local use](../../../docs/local-use.md). Do not treat synthetic tests as live acceptance or upload private logs/results.
+Results remain OFFICIAL_PAGE / PARTIAL, including actual unsupported rows. Genshin excludes artifacts and full stat panels. Star Rail uses the official cultivation page and saves only the current fields it renders. Other clients, platforms and restart retention need their own acceptance evidence. For standalone login or low-level integration read [client bridge](../../../docs/client-bridge.md). Do not treat synthetic tests as live acceptance or upload private logs/results.

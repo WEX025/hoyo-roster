@@ -121,7 +121,7 @@ function fixture({ delayedSelection = false, delayedBack = false, delayedLabels 
     record: (_game, _url, _surface, data) => data,
   };
   const reader = createGenshinPageSource(ui);
-  const query = (source, extra = {}, generation = 0) => ({ source, params: { uid: role.uid, region: role.region, ...extra }, body: null, generation, signal: new AbortController().signal });
+  const query = (source, extra = {}, generation = 0) => ({ source, params: { uid: role.uid, region: role.region, ...extra }, generation, signal: new AbortController().signal });
   return { counts, reader, query, selected, setUid: uid => { role.uid = uid; }, setBlocker: value => { blocker = value; }, setNickname: n => { nickname = n; }, replacePage: () => { current = { ...tab, id: "replacement" }; } };
 }
 
@@ -380,7 +380,7 @@ for (const clipped of [false, true]) test(`ZZZ reuses a roster and verifies the 
     record: (_game, _url, _surface, value) => value,
   };
   const source = createZzzPageSource(ui);
-  const query = (kind, names) => ({ source: "page:" + kind, body: null, generation: 0, signal: new AbortController().signal,
+  const query = (kind, names) => ({ source: "page:" + kind, generation: 0, signal: new AbortController().signal,
     params: { uid: role.uid, region: role.region, ...(names ? { names } : {}) } });
   await source.read(query("roster"));
   const first = await source.read(query("detail", ["Alpha"]));

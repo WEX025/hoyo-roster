@@ -1,5 +1,4 @@
-import { missedPageAction, pagePanelLimits, pageSourceNames, readDom } from "../../client_page.mjs";
-import { sourceFailure } from "../../client_network.mjs";
+import { missedPageAction, pagePanelLimits, pageSourceNames, readDom, sourceFailure } from "../../client_page.mjs";
 
 export const PAGE = "https://act.mihoyo.com/ys/event/calculator/index.html#/character";
 export const sourceNames = pageSourceNames;
@@ -69,8 +68,8 @@ export function createGenshinPageSource(ui) {
       return owned(tab, signal, params, { repair: false });
     }
   }
-  async function read({ source, params, body, signal, generation, recheck = false, parallelPages = false, peerRoster = false }) {
-    if (body !== null || !params || typeof params !== "object" || Array.isArray(params)) throw sourceFailure("CLIENT_PROTOCOL_ERROR");
+  async function read({ source, params, signal, generation, recheck = false, parallelPages = false, peerRoster = false }) {
+    if (!params || typeof params !== "object" || Array.isArray(params)) throw sourceFailure("CLIENT_PROTOCOL_ERROR");
     let tab = await ui.page(PAGE, signal);
     if (source === "page:identity") {
       prepared = null;

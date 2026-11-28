@@ -90,7 +90,6 @@ def test_staggered_source_starts_require_page_lanes_and_protect_other_calls():
     validate_start_intervals(calls, 1000)
     for invalid in (
         calls + [page("genshin", 3500)],
-        calls + [{"method": "service.prepare", "started": 3100}],
         calls + [{"game": "zzz", "method": "source.read", "started": 3100}],
     ):
         with pytest.raises(ValueError, match="SOURCE_START_GATE_VIOLATION"):

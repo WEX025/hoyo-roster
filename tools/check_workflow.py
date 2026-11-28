@@ -30,6 +30,16 @@ REMOVED = (
     "games/hsr/browser_launch.py",
     "games/hsr/endpoint_specs.py",
     "games/hsr/login_provider.py",
+    "client_network.mjs",
+    "games/genshin/client_source.mjs",
+    "games/zzz/client_source.mjs",
+    "games/hsr/candidate.py",
+    "contracts/data/manifest.json",
+    "contracts/tools/validate_repository.py",
+    "storage/candidate.py",
+    "source.py",
+    "sync.py",
+    "validation.py",
 )
 OLD_FLAGS = {
     "--auth-root",
@@ -42,6 +52,8 @@ OLD_FLAGS = {
     "--login-timeout",
     "--headless",
     "--resume-discovery",
+    "--run-id",
+    "--generation",
 }
 OLD_SYMBOLS = {
     "coordinate_login",
@@ -91,7 +103,8 @@ def validation_status_problems(text: str) -> list[str]:
     )
     historical = text.replace(blocks[0], "")
     if re.search(
-        r"当前\s*(?:Windows|macOS)[^\n]*(?:未通过|已通过|\bPASS\b|\bFAILED\b|\bSUCCEEDED\b)",
+        r"(?:当前\s*(?:Windows|macOS|Mac)|(?:Windows|macOS|Mac)\s*当前)"
+        r"[^\n]*(?:未通过|已通过|(?<![A-Za-z_])(?:PASS|PENDING|FAILED|SUCCEEDED)(?![A-Za-z_]))",
         historical,
     ):
         problems.append("CONFLICTING_CURRENT_PLATFORM_CLAIM")

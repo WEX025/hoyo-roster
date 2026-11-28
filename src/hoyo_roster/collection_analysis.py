@@ -51,7 +51,7 @@ def validate_start_intervals(clients, interval_ms):
     if type(interval_ms) is not int or interval_ms not in (1000, 1500, 2000):
         raise ValueError("INVALID_SOURCE_INTERVAL")
     calls = sorted(
-        (row for row in clients if row["method"] in ("source.read", "service.prepare")),
+        (row for row in clients if row["method"] == "source.read"),
         key=lambda row: row["started"],
     )
     previous = None

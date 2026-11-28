@@ -1,6 +1,36 @@
 // Public UI operations only; this layer has no game imports or authentication storage.
-import { checkSignal, sourceFailure } from "./client_network.mjs";
 import { createMetrics } from "./client_metrics.mjs";
+
+export function sourceFailure(code) {
+  const error = new Error(code);
+  error.code = code;
+  return error;
+}
+
+export function checkSignal(signal) { signal.throwIfAborted(); }
+
+export async function sourceStep(query, action, timeoutMs = 45000) {
+  checkSignal(query.signal);
+  const deadline = new AbortController();
+  const timer = setTimeout(() => deadline.abort(sourceFailure("SOURCE_REQUEST_NOT_OBSERVED")), timeoutMs);
+  const signal = AbortSignal.any([query.signal, deadline.signal]);
+  // Allow an in-flight SDK action to unwind on peer authentication loss before login.
+  const hardStop = AbortSignal.any([query.lifetimeSignal ?? query.signal, deadline.signal]);
+  let onAbort;
+  const cancelled = new Promise((resolve, reject) => {
+    onAbort = () => reject(hardStop.reason);
+    hardStop.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([Promise.resolve().then(() => {
+      checkSignal(signal);
+      return action({ ...query, signal });
+    }), cancelled]);
+  } finally {
+    clearTimeout(timer);
+    hardStop.removeEventListener("abort", onAbort);
+  }
+}
 
 export const pageSourceNames = Object.freeze(["page:identity", "page:roster", "page:detail"]);
 export const pageRoundSource = "page:round";

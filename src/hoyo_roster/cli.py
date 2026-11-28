@@ -1,43 +1,21 @@
-"""Collect private local Genshin or ZZZ state.
+"""Collect private local Genshin, Zenless Zone Zero, and Honkai: Star Rail data.
 
-Honkai: Star Rail is temporarily unavailable; please do not use it.
-Genshin currently excludes artifacts and full stat panels.
+Online collection uses the client's built-in browser. Star Rail uses its
+official cultivation page. Genshin excludes artifacts and full stat panels.
 """
 
 from __future__ import annotations
 import argparse
 import asyncio
-import importlib
 import re
-import uuid
 from pathlib import Path
-from .errors import OperationError
+from .errors import OperationError, WorkspaceError
 from .progress import emit
 from .platform_io import run_async
-from .validation import CONTRACT_ROOT as CONTRACT_ROOT
-from .user_workspace import (
-    GAMES,
-    LocalSnapshotStore,
-    WorkspaceError,
-    direct_configuration,
-)
+from .models import PAGE_GAMES
+from .workflow import run_task as run
 
-OPERATIONS = (
-    "discover",
-    "init",
-    "sync",
-    "login",
-    "inspect",
-    "recover",
-    "cleanup-generation",
-    "cleanup-candidate",
-)
-
-
-def print_current_result(store: LocalSnapshotStore) -> None:
-    current = store.current()
-    if current is not None:
-        print(f"CURRENT_RESULT={current / 'data' / store.game}")
+OPERATIONS = ("discover", "sync", "login")
 
 
 class PrivateArgumentParser(argparse.ArgumentParser):
@@ -65,7 +43,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--game",
-        choices=(*GAMES, "all"),
+        choices=(*PAGE_GAMES, "all"),
         help="选择 genshin/zzz/hsr/all；默认 all，登录后自动发现本人 UID",
     )
     parser.add_argument(
@@ -96,148 +74,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--stream-characters", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--collection-run", type=Path, help=argparse.SUPPRESS)
-    parser.add_argument("--run-id", help="owned candidate UUID for explicit cleanup")
-    parser.add_argument(
-        "--generation", help="verified generation UUID for recovery or non-current cleanup"
-    )
     parser.add_argument("--version", action="version", version="0.1.0rc1")
     return parser
-
-
-def select_configuration(args):
-    if args.game is None:
-        raise WorkspaceError("GAME_REQUIRED")
-    if args.uid is None:
-        raise WorkspaceError("UID_REQUIRED")
-    if args.run_id is not None and args.operation != "cleanup-candidate":
-        raise WorkspaceError("UNEXPECTED_CANDIDATE_RUN_ID")
-    if args.generation is not None and args.operation not in {"recover", "cleanup-generation"}:
-        raise WorkspaceError("UNEXPECTED_GENERATION")
-    for operation, name, missing, invalid in (
-        ("cleanup-candidate", "run_id", "CANDIDATE_RUN_ID_REQUIRED", "INVALID_CANDIDATE_RUN_ID"),
-        ("cleanup-generation", "generation", "GENERATION_REQUIRED", "INVALID_GENERATION"),
-        ("recover", "generation", None, "INVALID_GENERATION"),
-    ):
-        if args.operation != operation:
-            continue
-        value = getattr(args, name)
-        if value is None:
-            if missing:
-                raise WorkspaceError(missing)
-            continue
-        try:
-            if str(uuid.UUID(value)) != value:
-                raise ValueError
-        except ValueError:
-            raise WorkspaceError(invalid) from None
-    return (
-        direct_configuration(args.game, args.uid, storage_root=args.storage_root),
-        args.game,
-        args.operation,
-    )
-
-
-async def run(args, client=None) -> int:
-    if args.operation in {"discover", "login", "sync"}:
-        from .workflow import run_task
-
-        return await run_task(args, client=client)
-    if args.client_stdio:
-        raise WorkspaceError("ARGUMENTS_INVALID")
-    if args.game == "all":
-        raise WorkspaceError("ARGUMENTS_INVALID")
-    config, game, operation = select_configuration(args)
-    candidate = importlib.import_module(f"hoyo_roster.games.{game}.candidate")
-    store = LocalSnapshotStore(
-        CONTRACT_ROOT, config, game, candidate_policy=candidate.candidate_policy()
-    )
-    result = None
-    try:
-        with store.locked():
-            print(f"RESULT_SCOPE={store.root}\nCURRENT_POINTER={store.current_file}")
-            result = await run_locked(args, config, game, operation, store)
-    finally:
-        # Persistence remains observable even if collection, close, cancellation or lock release fails.
-        print(
-            f"COMMIT_STATE={store.commit_state}\nCLEANUP_PENDING={'YES' if store.cleanup_pending else 'NO'}"
-        )
-        if store.cleanup_pending:
-            emit("CLEANUP_PENDING")
-    return result
-
-
-async def run_locked(args, config, game, operation, store):
-    if operation == "inspect":
-        state = store.inspect()
-        if state["current"] == "PRESENT":
-            print_current_result(store)
-        print(
-            f"CURRENT_WORKSPACE={state['current']}\nRECOVERY_REQUIRED={'YES' if state['recovery_required'] else 'NO'}"
-        )
-        for item in state["generations"]:
-            print(
-                f"GENERATION={item['generation']}\nGENERATION_STATUS={item['status']}\nGENERATION_CURRENT={'YES' if item['current'] else 'NO'}"
-            )
-        candidate = importlib.import_module(f"hoyo_roster.games.{game}.candidate")
-        try:
-            region = store.candidate_region
-            candidate_uid = config.uid(game)
-        except WorkspaceError:
-            region = None
-            candidate_uid = None
-            print("IDENTITY_BOUNDARY=UNPROVEN")
-        for item in candidate.inspect_candidates(
-            candidate_base=store.candidate_base,
-            uid=candidate_uid,
-            region=region,
-        ):
-            print(
-                f"CANDIDATE_RUN_ID={item.run_id}\nCANDIDATE_STATUS={item.status}\nCANDIDATE_CLEANUP_ALLOWED={'YES' if item.cleanup_allowed else 'NO'}"
-            )
-            if not item.cleanup_allowed:
-                print(
-                    "提示=候选归属或内容未通过核验；保留并私下备份，确认来源后人工处置，不按 UUID 删除。"
-                )
-        return 0
-    if operation == "recover":
-        store.recover(args.generation)
-        emit("SAVED")
-        print_current_result(store)
-        return 0
-    if operation == "cleanup-generation":
-        if args.generation is None:
-            raise WorkspaceError("GENERATION_REQUIRED")
-        store.cleanup_generation(args.generation)
-        print("LOCAL_GENERATION=CLEANED")
-        return 0
-    if operation == "cleanup-candidate":
-        if args.run_id is None:
-            raise WorkspaceError("CANDIDATE_RUN_ID_REQUIRED")
-        candidate = importlib.import_module(f"hoyo_roster.games.{game}.candidate")
-        try:
-            candidate.cleanup_candidate(
-                args.run_id,
-                candidate_base=store.candidate_base,
-                uid=config.uid(game),
-                region=store.candidate_region,
-            )
-        except candidate.CandidateCleanupError as error:
-            code = str(error)
-            raise WorkspaceError(
-                code
-                if code in {"CANDIDATE_SCOPE_MISMATCH", "CANDIDATE_OWNERSHIP_UNPROVEN"}
-                else "CANDIDATE_CLEANUP_FAILED"
-            ) from None
-        print("LOCAL_CANDIDATE=CLEANED")
-        return 0
-    if operation != "init":
-        raise WorkspaceError("ARGUMENTS_INVALID")
-    store.prepare()
-    print_current_result(store)
-    if store.cleanup_pending:
-        return 1
-    print("LOCAL_WORKSPACE=READY")
-    return 0
 
 
 def main(argv: list[str] | None = None, *, client=None) -> int:
@@ -250,9 +88,6 @@ def main(argv: list[str] | None = None, *, client=None) -> int:
     ):
         print("LOCAL_WORKSPACE=FAIL\nERROR_CODE=WORKFLOW_OPTIONS_INVALID")
         return 1
-    if args.client_stdio and args.operation not in {"sync", "discover", "login"}:
-        print("LOCAL_WORKSPACE=FAIL\nERROR_CODE=ARGUMENTS_INVALID")
-        return 1
     if args.client_stdio and client is None:
         from .worker import serve
 
@@ -263,7 +98,7 @@ def main(argv: list[str] | None = None, *, client=None) -> int:
         hint = (
             "当前 Python 的 Windows asyncio 接口未经兼容审阅；使用已验证的 CPython 3.12.14，或按 platform-support 文档重新验证运行时。"
             if str(error) == "WINDOWS_ASYNCIO_UNSUPPORTED_RUNTIME"
-            else "执行 --operation inspect；按 local-use 文档恢复。归属不明时保留并私下备份，核实来源后人工处置，不按 UUID 删除。"
+            else "请按 docs/local-use.md 检查参数、路径和工作流状态。"
         )
         print(f"LOCAL_WORKSPACE=FAIL\nERROR_CODE={error}\n提示={hint}")
         return 1
@@ -280,6 +115,6 @@ def main(argv: list[str] | None = None, *, client=None) -> int:
         return 130
     except Exception:
         print(
-            "LOCAL_WORKSPACE=FAIL\nERROR_CODE=LOCAL_OPERATION_FAILED\n提示=执行 --operation inspect 并按文档恢复；不要提交浏览器状态或原始响应。"
+            "LOCAL_WORKSPACE=FAIL\nERROR_CODE=LOCAL_OPERATION_FAILED\n提示=请按 docs/local-use.md 检查工作流状态。"
         )
         return 1

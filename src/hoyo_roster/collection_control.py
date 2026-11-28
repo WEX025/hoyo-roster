@@ -45,7 +45,6 @@ def record_game_states(attempt, states):
     allowed = GameProgress.unfinished | {
         "COMPLETED",
         "VERIFIED",
-        "NO_ROLES",
         "FAILED",
         "CANCELLED",
         "INTERRUPTED",

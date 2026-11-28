@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
-import { hitPoint, missedPageAction, pagePanelLimits, pageSourceNames, readDom } from "../../client_page.mjs";
-import { sourceFailure } from "../../client_network.mjs";
+import { hitPoint, missedPageAction, pagePanelLimits, pageSourceNames, readDom, sourceFailure } from "../../client_page.mjs";
 import { referenceRelicSet } from "./relic_reference.mjs";
 
 export const PAGE = "https://act.mihoyo.com/sr/event/cultivation-tool/index.html";
@@ -984,8 +983,8 @@ export function createHsrPageSource(ui, {
     };
   }
 
-  async function read({ source, params, body, signal, generation, recheck = false, reassignOnLoadFailure = false }) {
-    if (body !== null || !params || typeof params !== "object" || Array.isArray(params)) throw sourceFailure("CLIENT_PROTOCOL_ERROR");
+  async function read({ source, params, signal, generation, recheck = false, reassignOnLoadFailure = false }) {
+    if (!params || typeof params !== "object" || Array.isArray(params)) throw sourceFailure("CLIENT_PROTOCOL_ERROR");
     const keys = Object.keys(params).sort().join(",");
     let tab = source === "page:detail" ? identityContext?.tab : await ui.page(PAGE, signal);
     if (source === "page:identity") {

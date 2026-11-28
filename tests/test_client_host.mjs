@@ -8,7 +8,6 @@ import { pumpWindow } from "../src/hoyo_roster/client_runner.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const python = join(root, ".venv", process.platform === "win32" ? "Scripts" : "bin", process.platform === "win32" ? "python.exe" : "python");
-const fixtures = JSON.parse(await readFile(new URL("./client-sources.json", import.meta.url), "utf8"));
 
 function browserFixture() {
   const events = [];
@@ -43,7 +42,7 @@ test("Host without a source reader advertises the limitation explicitly", async 
   const attached = await host.exchange(request(1, "session.attach", null));
   assert.equal(attached.result.source_reader, false);
   const result = await host.exchange(request(2, "source.read", attached.session,
-    { game: "zzz", source: "binding", params: {}, body: null }));
+    { game: "zzz", source: "page:identity", params: {} }));
   assert.equal(result.error, "SOURCE_ADAPTER_MISSING");
   assert.deepEqual(fixture.events, []);
 });
@@ -51,19 +50,19 @@ test("Host without a source reader advertises the limitation explicitly", async 
 test("Declared per-game source support is enforced before reading and copied", async () => {
   const fixture = browserFixture();
   let reads = 0;
-  const sourceNames = { genshin: ["binding"] };
+  const sourceNames = { genshin: ["page:identity"] };
   const host = createClientHost(fixture.browser, { sourceNames, readSource: async () => { reads++; } });
-  sourceNames.genshin.push("cultivation-avatar-list");
+  sourceNames.genshin.push("page:detail");
   const attached = await host.exchange(request(1, "session.attach", null));
   const checked = await host.exchange(request(2, "source.check", attached.session,
-    {game:"genshin", sources:["binding", "cultivation-avatar-list"]}));
-  assert.deepEqual(checked.result, {available:["binding"]});
+    {game:"genshin", sources:["page:identity", "page:detail"]}));
+  assert.deepEqual(checked.result, {available:["page:identity"]});
   const result = await host.exchange(request(3, "source.read", attached.session,
-    {game:"zzz",source:"binding",params:{},body:null}));
+    {game:"zzz",source:"page:identity",params:{}}));
   assert.equal(result.error,"CLIENT_SOURCE_UNAVAILABLE");
   assert.equal(reads,0);
   const malformed = await host.exchange(request(4, "source.check", attached.session,
-    {game:"genshin",sources:["binding","binding"]}));
+    {game:"genshin",sources:["page:identity","page:identity"]}));
   assert.equal(malformed.error,"CLIENT_PROTOCOL_ERROR");
 });
 
@@ -86,7 +85,7 @@ test("Login confirmation retains the same page and performs no data reads", asyn
 
 test("old generations never start another source and only a current identity read can confirm expiry", async () => {
   const fixture = browserFixture(), reads = [];
-  const host = createClientHost(fixture.browser, { pageReader: true, readSource: async q => {
+  const host = createClientHost(fixture.browser, { readSource: async q => {
     reads.push(q);
     return { json: "{}", origin: {}, evidence: {} };
   } });
@@ -98,8 +97,8 @@ test("old generations never start another source and only a current identity rea
   while (!host.pendingQuestion()) await new Promise(resolve => setTimeout(resolve, 1));
   await host.answerLogin("completed", host.pendingQuestion().attempt);
   await login;
-  const fields = { game: "zzz", params: {}, body: null };
-  for (const source of ["page:identity", "binding"]) {
+  const fields = { game: "zzz", params: {} };
+  for (const source of ["page:identity", "page:detail"]) {
     assert.equal((await call("source.read", { ...fields, source, generation: 0 })).error, "AUTHENTICATION_REQUIRED");
     assert.equal((await call("source.read", { ...fields, source, generation: 2 })).error, "CLIENT_PROTOCOL_ERROR");
   }
@@ -129,50 +128,13 @@ test("Session changes and unregistered source operations are rejected", async ()
   assert.equal((await host.exchange(request(2, "login.open", "wrong", {}))).error, "CLIENT_PROTOCOL_ERROR");
   assert.equal((await host.exchange(request(2, "source.read", attach.session,
     { game: "zzz", source: "unregistered" }))).error, "CLIENT_PROTOCOL_ERROR");
+  assert.equal((await host.exchange(request(3, "source.read", attach.session,
+    { game: "zzz", source: "binding", params: {} }))).error, "CLIENT_PROTOCOL_ERROR");
+  assert.equal((await host.exchange(request(4, "service.prepare", attach.session,
+    { game: "zzz", service: "cultivate", params: {} }))).error, "CLIENT_PROTOCOL_ERROR");
 });
 
-test("Synthetic reader drives production worker through confirmation, both games, validation and saving", { timeout: 120000 }, async () => {
-  const fixture = browserFixture();
-  const temporary = await realpath(await mkdtemp(join(tmpdir(), "hoyo-client-pipe-")));
-  let authenticated = false;
-  const reads = [];
-  const host = createClientHost(fixture.browser, { serviceSources:{zzz:{cultivate:"cultivate:badge-login"}}, prepareService: async query => {
-    assert.equal(query.browser,fixture.browser);
-    return {ready:true,origin:{url:"https://api-takumi.mihoyo.com/common/badge/v1/login/account",method:"POST",status:200,redirected:false}};
-  }, readSource: async query => {
-    assert.equal(query.browser, fixture.browser);
-    if (!authenticated) {
-      const error = new Error("AUTHENTICATION_REQUIRED");
-      error.code = "AUTHENTICATION_REQUIRED";
-      throw error;
-    }
-    reads.push([query.game, query.source]);
-    return fixtures[query.game][query.source];
-  } });
-  const task = host.startTask({ python, cwd: root,
-    storageRoot: join(temporary, "results"), runtimeRoot: join(temporary, "runtime") });
-  try {
-    for (let n = 0; n < 1000 && !host.pendingQuestion() && !task.status().done; n++) {
-      await task.pump({waitMs: 25});
-    }
-    assert.ok(host.pendingQuestion(), JSON.stringify(task.status()));
-    authenticated = true; // Represents the person completing the browser login.
-    await host.answerLogin("completed", host.pendingQuestion().attempt);
-    while (!task.status().done) await task.pump({waitMs: 100});
-    const result = await task.completion;
-    assert.equal(result.code, 0, result.events.join("\n"));
-    assert.equal(reads.filter(([g,s]) => g === "genshin" && s === "cultivation-avatar-list").length, 2);
-    assert.equal(reads.filter(([g,s]) => g === "zzz" && s === "record:avatar/basic").length, 2);
-    assert.equal(result.events.filter(e => e === "PROGRESS=LOGIN_COMPLETED").length, 1);
-    assert.ok(result.events.includes("TASK_STATUS=PASS"));
-    assert.equal(result.events.filter(e => e.startsWith("CURRENT_RESULT=")).length, 2);
-  } finally {
-    if (!task.status().done) { task.cancel(); await task.completion; }
-    await rm(temporary, { recursive: true, force: true });
-  }
-});
-
-test("Default production host reports both missing adapters without prompting or creating results", {timeout:15000}, async () => {
+test("Default production host reports missing adapters for all games without prompting or creating results", {timeout:15000}, async () => {
   const fixture = browserFixture();
   const temporary = await realpath(await mkdtemp(join(tmpdir(),"hoyo-missing-adapter-")));
   const host = createClientHost(fixture.browser);
@@ -181,8 +143,8 @@ test("Default production host reports both missing adapters without prompting or
     while (!task.status().done) await task.pump({waitMs:100});
     const result = await task.completion;
     assert.equal(result.code,1);
-    for (const game of ["genshin","zzz"]) assert.ok(result.events.includes("GAME="+game));
-    assert.equal(result.events.filter(line=>line==="ERROR_CODE=SOURCE_ADAPTER_MISSING").length,2);
+    for (const game of ["genshin","zzz","hsr"]) assert.ok(result.events.includes("GAME="+game));
+    assert.equal(result.events.filter(line=>line==="ERROR_CODE=SOURCE_ADAPTER_MISSING").length,3);
     assert.equal(result.events.filter(line=>line.startsWith("MISSING_SOURCE=")).length,9);
     assert.ok(result.events.includes("TASK_STATUS=FAIL"));
     assert.equal(host.pendingQuestion(),null);
@@ -309,7 +271,7 @@ test("Cancel settles a hanging source, releases the lease and ignores late resul
     const next = createClientHost(browser).startTask({python,cwd:root,operation:"login"});
     next.cancel();
     await deadline(next.completion);
-    finish(fixtures.genshin.binding);
+    finish({ json: "{}", origin: {}, evidence: {} });
     await new Promise(resolve=>setImmediate(resolve));
     assert.deepEqual(task.status(),before);
     const {existsSync} = await import("node:fs");
@@ -413,11 +375,11 @@ test("three page lanes can be active while actual starts remain staggered", {tim
       "request(1, None, 'session.attach', {})",
       "session = json.loads(input())['session']",
       "for i, game in enumerate(('genshin', 'zzz', 'hsr'), 2):",
-      "    request(i, session, 'source.read', dict(game=game, source='page:identity', params={}, body=None))",
+      "    request(i, session, 'source.read', dict(game=game, source='page:identity', params={}))",
       "assert {reply['id'] for reply in (json.loads(input()) for _ in range(3)) if reply['error'] is None} == {2, 3, 4}",
       "send(dict(event='end', code=0))",
     ].join("\n"));
-    const host = createClientHost(browserFixture().browser, {pageReader: true, readSource: async q => {
+    const host = createClientHost(browserFixture().browser, {readSource: async q => {
       starts.set(q.game, performance.now());
       if (starts.size === 3) release();
       await barrier;
@@ -490,11 +452,11 @@ test("a window shorter than the shared gate waits without polling or starting an
       "request(1, None, 'session.attach', {})",
       "session = json.loads(input())['session']",
       "for i, game in enumerate(('genshin', 'zzz'), 2):",
-      "    request(i, session, 'source.read', dict(game=game, source='page:identity', params={}, body=None))",
+      "    request(i, session, 'source.read', dict(game=game, source='page:identity', params={}))",
       "for i in range(2): assert json.loads(input())['error'] is None",
       "send(dict(event='end', code=0))",
     ].join("\n"));
-    const host = createClientHost(browserFixture().browser, { pageReader: true, readSource: async () => {
+    const host = createClientHost(browserFixture().browser, { readSource: async () => {
       starts.push(performance.now());
       return { json: "{}", origin: {}, evidence: {} };
     } });
@@ -554,7 +516,7 @@ test("Cancellation reaps a process which ignores graceful termination", {timeout
   }
 });
 
-test("A real worker stops both games when the browser fails during login recovery", {timeout:15000}, async () => {
+test("A serial worker stops following games when the browser fails during login recovery", {timeout:15000}, async () => {
   const {browser} = browserFixture();
   browser.tabs.list = async () => { throw new Error("Synthetic SDK failure"); };
   const temporary = await realpath(await mkdtemp(join(tmpdir(),"hoyo-login-failure-")));
@@ -565,12 +527,12 @@ test("A real worker stops both games when the browser fails during login recover
     error.code = "AUTHENTICATION_REQUIRED";
     throw error;
   }});
-  const task = host.startTask({python,cwd:root,operation:"discover",runtimeRoot:join(temporary,"runtime")});
+  const task = host.startTask({python,cwd:root,operation:"discover",parallelGames:false,runtimeRoot:join(temporary,"runtime")});
   try {
     await pumpUntil(task,()=>task.status().done);
     const result = await deadline(task.completion);
     assert.equal(result.code,1);
-    assert.deepEqual(reads,[["genshin","binding"],["genshin","binding"]]);
+    assert.deepEqual(reads,[["genshin","page:identity"],["genshin","page:identity"]]);
     assert.ok(result.events.includes("ERROR_CODE=CLIENT_REQUEST_FAILED"));
     assert.ok(!result.events.includes("GAME=zzz"));
   } finally {

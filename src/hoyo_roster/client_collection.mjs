@@ -5,7 +5,7 @@ import { pumpSlice } from "./client_runner.mjs";
 
 const fixedProgress = events => events.filter(event =>
   /^(?:PAGE_GAME_BEGIN|PAGE_COLLECTION)=(?:genshin|zzz|hsr)$/.test(event) ||
-  /^GAME_STATE=(?:genshin|zzz|hsr):(?:CHECKING_IDENTITY|COLLECTING|WAITING_LOGIN|COMPLETED|VERIFIED|NO_ROLES|FAILED|CANCELLED)$/.test(event) ||
+  /^GAME_STATE=(?:genshin|zzz|hsr):(?:CHECKING_IDENTITY|COLLECTING|WAITING_LOGIN|COMPLETED|VERIFIED|FAILED|CANCELLED)$/.test(event) ||
   /^COLLECTION_MODE=(?:PARALLEL|SERIAL)$/.test(event) ||
   /^PAGE_SOURCE=(?:genshin|zzz|hsr):(?:identity|roster|detail)$/.test(event) ||
   /^PAGE_(?:PASS|DETAILS_DONE)=\d{1,5}$/.test(event) ||

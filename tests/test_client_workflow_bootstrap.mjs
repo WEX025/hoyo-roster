@@ -27,7 +27,7 @@ if (!vm.SourceTextModule) {
     execute[promisify.custom] = (file, args, options) => {
       calls.push({ file, args, options });
       if (args.some(a => a.includes("sys.version_info"))) return Promise.resolve({ stdout: "1" });
-      if (args.includes("import portalocker,platformdirs,jsonschema")) return Promise.reject(Error("synthetic missing dependency"));
+      if (args.includes("import portalocker,platformdirs")) return Promise.reject(Error("synthetic missing dependency"));
       assert.ok(args.some(a => a.includes("hoyo_roster.bootstrap")));
       assert.equal(file, "synthetic-python");
       const pending = new Promise(resolve => {

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createClientHost } from "../src/hoyo_roster/client_host.mjs";
-import { sourceStep, sourceFailure } from "../src/hoyo_roster/client_network.mjs";
+import { sourceStep, sourceFailure } from "../src/hoyo_roster/client_page.mjs";
 import { pumpWindow } from "../src/hoyo_roster/client_runner.mjs";
 import { recordCollection } from "../src/hoyo_roster/client_collection.mjs";
 
@@ -21,7 +21,7 @@ for (const parallelGames of [undefined, false]) test(`one real worker ${parallel
   const temp = await realpath(await mkdtemp(join(tmpdir(),"hoyo-parallel-")));
   const active = new Set(), starts = [], reads = [], completions = [], characters = [];
   let peak = 0, insidePump = false, observedIndependentCommit = false;
-  const host = createClientHost(browser(), { pageReader:true, readSource:async q=>{
+  const host = createClientHost(browser(), { readSource:async q=>{
     assert.ok(insidePump);
     assert.equal(active.has(q.game),false);
     active.add(q.game);peak=Math.max(peak,active.size); starts.push(performance.now());reads.push([q.game,q.source]);
@@ -89,7 +89,7 @@ for (const parallelGames of [undefined, false]) test(`one real worker ${parallel
 test("cancelling an overlapped worker aborts all three sources and discards late replies", {timeout:15000}, async () => {
   const temp = await realpath(await mkdtemp(join(tmpdir(),"hoyo-parallel-cancel-")));
   const calls = [], release = [];
-  const host = createClientHost(browser(), {pageReader:true,readSource:q=>new Promise(resolve=>{
+  const host = createClientHost(browser(), {readSource:q=>new Promise(resolve=>{
     calls.push(q);release.push(()=>resolve(record(q.game,q.source)));
   })});
   const task=host.startTask({python,cwd:root,parallelGames:true,runtimeRoot:join(temp,"runtime"),storageRoot:join(temp,"results")});
@@ -119,7 +119,7 @@ test("startup authentication drains the stale page action before login and resum
     get: async () => page, new: async () => { throw Error("unexpected new login tab"); } };
   let firstGame, probes = 0;
   const business = [];
-  const host = createClientHost({ tabs }, { pageReader: true, readSource: query => sourceStep(query, async q => {
+  const host = createClientHost({ tabs }, { readSource: query => sourceStep(query, async q => {
     if (!q.generation) {
       assert.equal(q.source, "page:identity");
       if (firstGame) {
@@ -173,7 +173,7 @@ test("startup authentication drains the stale page action before login and resum
 test("a transient identity failure refreshes only its own game while its peer completes", {timeout:20000}, async () => {
   const temp = await realpath(await mkdtemp(join(tmpdir(), "hoyo-local-login-")));
   let peerFinished = false, probes = 0;
-  const host = createClientHost(browser(), { pageReader: true, readSource: async q => {
+  const host = createClientHost(browser(), { readSource: async q => {
     assert.equal(q.generation, 0);
     assert.equal(q.source, "page:identity");
     if (q.game === "genshin") {
@@ -202,7 +202,7 @@ test("a transient identity failure refreshes only its own game while its peer co
 
 test("staggering shortens cross-game launches and preserves same-game spacing", {timeout:50000}, async () => {
   const temp = await realpath(await mkdtemp(join(tmpdir(), "hoyo-stagger-")));
-  const host = createClientHost(browser(), {pageReader:true, readSource:async q=>record(q.game,q.source)});
+  const host = createClientHost(browser(), {readSource:async q=>record(q.game,q.source)});
   const task = host.startTask({python,cwd:root,
     runtimeRoot:join(temp,"runtime"),storageRoot:join(temp,"results")});
   try {
