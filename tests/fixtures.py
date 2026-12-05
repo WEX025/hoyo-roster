@@ -3,6 +3,7 @@
 from collections import Counter
 
 from hoyo_roster.client import ClientSession
+from hoyo_roster.models import PAGE_GAMES
 
 UID_A = "123456789"
 UID_B = "987654321"
@@ -20,6 +21,8 @@ class FakePort:
         self.fail_at = {}
         self.expire_at = set()
         self.generation = 0
+        self.game_generations = dict.fromkeys(PAGE_GAMES, 0)
+        self.login_game = None
         self.uid = UID_A
         self.login_changes_account = False
 
@@ -47,12 +50,15 @@ class FakePort:
             )
             result = {"available": [name for name in params["sources"] if name in available]}
         elif method == "login.open":
+            self.login_game = params.get("game")
             result = {"page": "synthetic-page"}
         elif method == "login.confirm":
             result = self.answers.pop(0) if self.answers else "completed"
             if result == "completed":
                 self.authenticated = True
                 self.generation += 1
+                for game in [self.login_game] if self.login_game else PAGE_GAMES:
+                    self.game_generations[game] += 1
                 if self.login_changes_account:
                     self.uid = UID_B
         else:

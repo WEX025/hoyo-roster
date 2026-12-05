@@ -233,9 +233,11 @@ async def run_page_game(
     async def pinned_check():
         return ((await probe())[0],)
 
-    role, profile, first_roster = await session.identity(check, probe=probe)
+    identity_version = session.version
+    role, profile, first_roster = await session.identity(progress, check, probe=probe)
     initial = (profile, first_roster)
     session.pin(game, (role,), pinned_check)
+    session.note_identity(game, identity_version)
     if checkpoint is not None:
         checkpoint.pin(game, role)
     if args.uid is not None and args.uid != role.uid:
@@ -341,9 +343,11 @@ async def run_page_game(
         progress.update("COLLECTING")
 
         async def checked_profile(*, round_start=True):
+            version = session.version
             observed_role, profile, raw_roster = await check(round_start=round_start, expected=role)
             if observed_role != role:
                 raise WrongAccount()
+            session.note_identity(game, version)
             return profile, raw_roster
 
         async def read_passes():
@@ -369,7 +373,15 @@ async def run_page_game(
                 raise
 
         try:
-            second = await session.collect(game, read_passes)
+            second = await session.collect(progress, read_passes)
+            while True:
+                guard_version = session.version
+                await session.check_before_write(game)
+                if session.version == guard_version:
+                    break
+                final, _ = await checked_profile(round_start=False)
+                if final != second["profile"]:
+                    raise SourceDataInvalid()
             validation_started = time.monotonic()
             validate_snapshot(second, game, normalize)
             print(

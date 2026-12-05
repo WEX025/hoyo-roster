@@ -57,8 +57,6 @@ class ConcurrentPort(PagePort):
     async def exchange(self, message):
         game = message["params"].get("game")
         if message["method"] != "source.read":
-            if message["method"].startswith("login."):
-                assert not self.active, "Login must wait for all peer readers"
             return await super().exchange(message)
         assert game not in self.active
         self.active.add(game)
@@ -68,6 +66,25 @@ class ConcurrentPort(PagePort):
             return await super().exchange(message)
         finally:
             self.active.remove(game)
+
+
+class GameLoginPort(ConcurrentPort):
+    def __init__(self):
+        super().__init__()
+        self.expired_games = set()
+        self.expire_game_at = set()
+
+    def source_error(self, game, source):
+        error = super().source_error(game, source)
+        if (game, source, self.counts[game, source]) in self.expire_game_at:
+            self.expired_games.add(game)
+        return "AUTHENTICATION_REQUIRED" if game in self.expired_games else error
+
+    async def exchange(self, message):
+        result = await super().exchange(message)
+        if message["method"] == "login.confirm" and result["result"] == "completed":
+            self.expired_games.discard(self.login_game)
+        return result
 
 
 @pytest.mark.parametrize(
@@ -87,14 +104,15 @@ def test_default_parallel_and_explicit_serial_save_two_complete_passes(
 
 
 @pytest.mark.parametrize("changed", [False, True])
-def test_parallel_recovery_quiesces_peers_and_rechecks_pinned_identities(tmp_path, changed, capsys):
-    port = ConcurrentPort()
-    port.expire_at.add(("zzz", "page:detail", 1))
+def test_parallel_recovery_restarts_only_the_affected_game_and_rechecks_identity(tmp_path, changed, capsys):
+    port = GameLoginPort()
+    port.expire_game_at.add(("zzz", "page:detail", 1))
     port.login_changes_account = changed
     assert cli.main(arguments(tmp_path, "--parallel-games"), client=port.client()) == int(changed)
     assert sum(c["method"] == "login.confirm" for c in port.calls) == 1
+    assert [c["params"] for c in port.calls if c["method"] == "login.open"] == [{"game": "zzz"}]
     if changed:
-        assert not snapshots(tmp_path)
+        assert all(p.parent.parent.name != "zzz" for p in snapshots(tmp_path))
     else:
         assert len(snapshots(tmp_path)) == 3
         output = capsys.readouterr().out.splitlines()
@@ -105,23 +123,18 @@ def test_parallel_recovery_quiesces_peers_and_rechecks_pinned_identities(tmp_pat
             states = [
                 line.split(":")[1] for line in output if line.startswith(f"GAME_STATE={game}:")
             ]
-            assert states == [
-                "CHECKING_IDENTITY",
-                "COLLECTING",
-                "WAITING_LOGIN",
-                "CHECKING_IDENTITY",
-                "COLLECTING",
-                "COMPLETED",
-            ]
-        # Interrupted, uncommitted game observations are read again.
-        assert port.counts["genshin", "page:roster"] >= 2
-        assert port.counts["zzz", "page:roster"] >= 3
+            expected = ["CHECKING_IDENTITY", "COLLECTING"]
+            if game == "zzz":
+                expected += ["WAITING_LOGIN", "CHECKING_IDENTITY", "COLLECTING"]
+            assert states == [*expected, "COMPLETED"]
+        assert port.counts["genshin", "page:roster"] == 2
+        assert port.counts["zzz", "page:roster"] == 3
 
 
 def test_parallel_recovery_does_not_reuse_confirmation_for_another_expiry(tmp_path):
-    port = ConcurrentPort()
+    port = GameLoginPort()
     for n in [1, 2]:
-        port.expire_at.add(("zzz", "page:detail", n))
+        port.expire_game_at.add(("zzz", "page:detail", n))
     assert cli.main(arguments(tmp_path, "--parallel-games"), client=port.client()) == 1
     assert sum(c["method"] == "login.confirm" for c in port.calls) == 1
 
@@ -191,17 +204,17 @@ def test_initial_login_precedes_three_double_passes_and_preserves_parallelism(tm
 
 
 def test_repeated_startup_auth_failure_stops_unverified_game(tmp_path):
-    port = ConcurrentPort()
+    port = GameLoginPort()
     for n in (1, 3):
-        port.expire_at.add(("zzz", "page:identity", n))
+        port.expire_game_at.add(("zzz", "page:identity", n))
     assert cli.main(arguments(tmp_path), client=port.client()) == 1
     assert sum(c["method"] == "login.confirm" for c in port.calls) == 1
     assert port.counts["zzz", "page:roster"] == 0
 
 
 def test_startup_login_requires_fresh_identity_before_that_game_collects(tmp_path):
-    port = ConcurrentPort()
-    port.expire_at.add(("zzz", "page:identity", 1))
+    port = GameLoginPort()
+    port.expire_game_at.add(("zzz", "page:identity", 1))
     port.fail_at["zzz", "page:identity", 3] = "SOURCE_DATA_INVALID"
     assert cli.main(arguments(tmp_path), client=port.client()) == 1
     assert port.counts["zzz", "page:roster"] == 0
@@ -238,39 +251,85 @@ def test_fast_game_commits_before_peer_finishes_first_identity(tmp_path, slow, f
         ]
 
 
-def test_relogin_restores_independent_scheduling_for_unfinished_games(tmp_path, capsys):
-    class DelayedRestart(ConcurrentPort):
+def test_healthy_games_finish_while_another_waits_for_login(tmp_path, capsys):
+    class DelayedLogin(GameLoginPort):
         async def exchange(self, message):
-            params = message["params"]
-            if (
-                params.get("game") == "genshin"
-                and params.get("source") == "page:roster"
-                and not self.generation
-            ):
-                # This first attempt must be cancelled before the shared login.
-                await asyncio.wait_for(asyncio.Event().wait(), 2)
-            if (
-                self.generation
-                and params.get("game") == "zzz"
-                and params.get("source") == "page:identity"
-                and not params.get("recheck")
-                and "genshin" not in {p.parent.parent.name for p in snapshots(tmp_path)}
-            ):
+            if message["method"] == "login.confirm":
                 async with asyncio.timeout(2):
-                    while "genshin" not in {p.parent.parent.name for p in snapshots(tmp_path)}:
+                    while {p.parent.parent.name for p in snapshots(tmp_path)} != {"genshin", "hsr"}:
                         await asyncio.sleep(0.001)
             return await super().exchange(message)
 
-    port = DelayedRestart()
-    port.expire_at.add(("zzz", "page:detail", 1))
+    port = DelayedLogin()
+    port.expired_games.add("zzz")
     assert cli.main(arguments(tmp_path), client=port.client()) == 0
     events = capsys.readouterr().out.splitlines()
-    resumed = events[events.index("PARALLEL_RECOVERY=QUIESCED") :]
-    assert resumed.index("GAME_STATE=genshin:COMPLETED") < resumed.index(
-        "GAME_STATE=zzz:COLLECTING"
-    )
+    assert events.index("GAME_STATE=genshin:COMPLETED") < events.index("PROGRESS=LOGIN_COMPLETED")
+    assert events.index("GAME_STATE=hsr:COMPLETED") < events.index("PROGRESS=LOGIN_COMPLETED")
     assert sum(c["method"] == "login.confirm" for c in port.calls) == 1
     assert len(snapshots(tmp_path)) == 3
+
+
+@pytest.mark.parametrize("shared_login", [False, True])
+def test_other_expired_game_refreshes_before_requesting_its_own_login(tmp_path, shared_login):
+    class QueuedLogin(GameLoginPort):
+        def __init__(self):
+            super().__init__()
+            self.zzz_login = asyncio.Event()
+            self.hsr_probe = asyncio.Event()
+
+        async def exchange(self, message):
+            method, params = message["method"], message["params"]
+            if method == "source.read" and params["game"] == "hsr":
+                await asyncio.wait_for(self.zzz_login.wait(), 2)
+                if params.get("recheck") and not self.generation:
+                    result = await super().exchange(message)
+                    self.hsr_probe.set()
+                    return result
+            if method == "login.open" and params["game"] == "zzz":
+                self.zzz_login.set()
+            if method == "login.confirm" and self.login_game == "zzz":
+                await asyncio.wait_for(self.hsr_probe.wait(), 2)
+                if shared_login:
+                    self.expired_games.discard("hsr")
+            return await super().exchange(message)
+
+    port = QueuedLogin()
+    port.expired_games.update(("zzz", "hsr"))
+    assert cli.main(arguments(tmp_path), client=port.client()) == 0
+    opened = [call["params"]["game"] for call in port.calls if call["method"] == "login.open"]
+    assert opened == (["zzz"] if shared_login else ["zzz", "hsr"])
+    assert len(snapshots(tmp_path)) == 3
+
+
+def test_new_identity_cannot_commit_before_active_pinned_peer_revalidates(tmp_path):
+    class ChangedAccount(GameLoginPort):
+        def __init__(self):
+            super().__init__()
+            self.genshin_in_roster = asyncio.Event()
+            self.zzz_checked_final_identity = asyncio.Event()
+
+        async def exchange(self, message):
+            method, params = message["method"], message["params"]
+            if method == "login.confirm":
+                await asyncio.wait_for(self.genshin_in_roster.wait(), 2)
+            if method == "source.read" and params["game"] == "hsr":
+                await asyncio.wait_for(self.zzz_checked_final_identity.wait(), 2)
+            if method == "source.read" and params["game"] == "genshin" and params["source"] == "page:roster":
+                self.genshin_in_roster.set()
+                await asyncio.wait_for(self.zzz_checked_final_identity.wait(), 2)
+            result = await super().exchange(message)
+            if method == "source.read" and params["game"] == "zzz" and params["source"] == "page:identity":
+                if self.counts["zzz", "page:identity"] == 5:
+                    self.zzz_checked_final_identity.set()
+            return result
+
+    port = ChangedAccount()
+    port.expired_games.add("zzz")
+    port.login_changes_account = True
+    assert cli.main(arguments(tmp_path), client=port.client()) == 1
+    assert port.zzz_checked_final_identity.is_set()
+    assert all(p.parent.parent.name != "zzz" for p in snapshots(tmp_path))
 
 
 def test_game_local_startup_failure_leaves_healthy_peer_running(tmp_path, capsys):
@@ -356,6 +415,7 @@ def test_private_pipe_routes_out_of_order_replies_and_rejects_unknown_ids(bad_id
 
 def test_two_healthy_auth_probes_do_not_block_each_other():
     from hoyo_roster.auth import SessionService
+    from hoyo_roster.progress import GameProgress
 
     async def run():
         session = SessionService(ConcurrentPort().client())
@@ -370,10 +430,10 @@ def test_two_healthy_auth_probes_do_not_block_each_other():
         async def fast():
             return "fast"
 
-        pending = asyncio.create_task(session.ensure_authenticated(0, probe=slow))
+        pending = asyncio.create_task(session.ensure_authenticated(GameProgress("zzz"), probe=slow))
         await entered.wait()
         try:
-            assert await asyncio.wait_for(session.ensure_authenticated(0, probe=fast), 1) == "fast"
+            assert await asyncio.wait_for(session.ensure_authenticated(GameProgress("hsr"), probe=fast), 1) == "fast"
             assert not pending.done()
         finally:
             release.set()

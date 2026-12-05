@@ -22,7 +22,7 @@
 
 低层集成在主动工具回合里 `await pumpWindow(task)`。短窗口最多使用十秒启动预算，返回前收拢在途动作。需要较长前台调用时可使用 `pumpSlice`。启动预算、来源时限和收尾见[持久化工作流](timed-collection.md#固定状态机)。
 
-`host.pendingQuestion()` 返回登录问题与本次 `attempt`。本人在官方页面完成并明确确认后调用 `await host.answerLogin("completed", question.attempt)`。尚未完成时提交 `waiting`，取消时调用 `task.cancel()`。再次失效时使用新的登录尝试。登录结束后由游戏重新核验官方身份。
+`host.pendingQuestion()` 返回登录问题与本次 `attempt`，游戏定向登录还返回 `game`。本人在官方页面完成并明确确认后调用 `await host.answerLogin("completed", question.attempt)`。尚未完成时提交 `waiting`，取消时调用 `task.cancel()`。并行任务报告 `canAdvanceWhileWaiting` 时，可继续在前台推进其他游戏。
 
 正常收尾关闭本次新建的辅助采集页并恢复临时视口。异常或取消后，低层调用方应先等待 `task.completion`，再调用 `await host.releasePageSettings()`。共享浏览器和主页面继续保留。
 
@@ -34,7 +34,7 @@
 
 `session.attach` 返回 `browser` 和 `source_reader`。可选的 `page_round_reader: true` 声明星铁支持 `page:round`。每款游戏通过 `source.check` 检查本次操作所需的页面来源。发现其他游戏同时拥有可用身份且无需登录时，可继续并行读取。
 
-`source.read` 支持 `page:identity`、`page:roster`、`page:detail` 和并行星铁的 `page:round`。`page:round` 合并本轮身份和拥有名单读取。登录失效复核使用带当前 `generation` 及 `recheck: true` 的 `page:identity`。换代后宿主拒绝过期请求。
+采集时 `login.open` 传入 `game`，宿主打开或复用该游戏已注册的官方页面。`source.read` 支持 `page:identity`、`page:roster`、`page:detail` 和并行星铁的 `page:round`。`page:round` 合并本轮身份和拥有名单读取。登录失效复核使用对应游戏当前 `generation` 及 `recheck: true` 的 `page:identity`。用户确认后，只更新对应游戏的代次，宿主拒绝该游戏的过期请求。
 
 来源记录包含 `json`、`origin` 和 `evidence`。`origin` 为 `{kind: "official-page", game, url}`，`evidence` 为 `{surface, generation}`。业务 JSON 只流经私有管道，公开进度和计时只记录固定状态与数量。
 

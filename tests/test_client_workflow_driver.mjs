@@ -2,17 +2,20 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createWorkflowDriver } from "../src/hoyo_roster/client_workflow.mjs";
 
-function fixture() {
+function fixture({ progressDuringLogin = false } = {}) {
   const calls = [], answers = [];
   let state = "PREPARING", attempts = 0, pending = null, done = false, cancelled = 0;
   const snapshot = () => ({ status: { state, done: ["FAILED", "CANCELLED", "SUCCEEDED"].includes(state),
     nextAction: state === "WAITING_LOGIN" ? "CONFIRM_LOGIN" : state === "WAITING_BROWSER" ? "ATTACH_BROWSER" : "CONTINUE",
-    question: pending ? { attempt: `1:${pending.attempt}` } : null }, attempt: 1 });
+    question: pending ? { attempt: `1:${pending.attempt}`, game: pending.game } : null }, attempt: 1 });
   const control = async (action, extra) => {
     calls.push(action);
     if (action === "prepare") state = "WAITING_BROWSER";
     if (action === "begin") state = "COLLECTING";
-    if (action === "observe") state = extra.attempt === null ? "COLLECTING" : "WAITING_LOGIN";
+    if (action === "observe") {
+      state = extra.attempt === null ? "COLLECTING" : "WAITING_LOGIN";
+      if (pending) assert.equal(extra.loginGame, pending.game);
+    }
     if (action === "finish") state = "VERIFYING";
     if (action === "verify") state = "REPORTING";
     if (action === "report") state = "SUCCEEDED";
@@ -24,9 +27,9 @@ function fixture() {
     assert.equal(attempt, pending.attempt); answers.push(answer); pending = null;
   } }, async advance() {
     attempts++;
-    if (attempts === 1) pending = { attempt: 7 };
-    else done = true;
-    return { done, question: pending };
+    if (attempts === 1) pending = { attempt: 7, game: "zzz" };
+    else if (!pending) done = true;
+    return { done, question: pending, canAdvanceWhileWaiting: progressDuringLogin && attempts === 1 };
   }, async cancel() { cancelled++; done = true; } };
   const driver = createWorkflowDriver({ directory: "/synthetic", initial: snapshot(), control,
     startSession: async () => { calls.push("startSession"); return session; } });
@@ -60,6 +63,19 @@ test("collection failure cancels and never runs validation/report", async () => 
   assert.equal(f.counts().cancelled, 1);
   assert.equal(f.calls.includes("report"), false);
   assert.equal(JSON.stringify(result).includes("private account"), false);
+});
+
+test("a pending targeted login allows another advance without consuming its confirmation", async () => {
+  const f = fixture({ progressDuringLogin: true });
+  const first = await f.driver.advance({ synthetic: true });
+  assert.equal(first.question.game, "zzz");
+  assert.equal(first.canAdvanceWhileWaiting, true);
+  const second = await f.driver.advance();
+  assert.deepEqual(second.question, first.question);
+  assert.equal(second.canAdvanceWhileWaiting, undefined);
+  assert.deepEqual(f.answers, []);
+  await f.driver.answerLogin("completed", second.question.attempt);
+  assert.equal((await f.driver.advance()).state, "SUCCEEDED");
 });
 
 test("concurrent advance is rejected and explicit cancellation remains CANCELLED", async () => {

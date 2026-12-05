@@ -63,16 +63,13 @@ def test_waiting_then_cancel_never_reads_game_sources():
 
 
 def test_explicit_recovery_cannot_open_login_in_an_active_parallel_session(tmp_path):
-    from hoyo_roster.auth import ParallelRecoveryRequired
-
     port = FakePort()
 
     async def run():
         async with SessionService(port.client(), tmp_path / "runtime") as session:
             session.parallel = True
-            with pytest.raises(ParallelRecoveryRequired) as interrupted:
+            with pytest.raises(ClientProtocolError):
                 await session.recover()
-            assert interrupted.value.version == session.version
 
     asyncio.run(run())
     assert not any(c["method"].startswith("login.") for c in port.calls)
@@ -80,49 +77,44 @@ def test_explicit_recovery_cannot_open_login_in_an_active_parallel_session(tmp_p
 
 def test_same_version_waiters_share_login_and_late_failure_uses_verified_version(tmp_path):
     from hoyo_roster.errors import AuthenticationRequired
+    from hoyo_roster.progress import GameProgress
 
     port = FakePort()
-    probes = 0
 
     async def expired():
-        nonlocal probes
-        probes += 1
         await asyncio.sleep(0)
-        raise AuthenticationRequired()
+        if not port.generation:
+            raise AuthenticationRequired()
+        return "recovered"
 
     async def run():
         async with SessionService(port.client(), tmp_path / "runtime") as session:
-            await asyncio.gather(
-                *(session.ensure_authenticated(0, probe=expired) for _ in range(2))
+            results = await asyncio.gather(
+                *(session.ensure_authenticated(GameProgress(game), probe=expired)
+                  for game in ("zzz", "hsr"))
             )
-            await session.ensure_authenticated(0, probe=expired)
-            assert session.version == session.browser_generation == 1
+            assert results == ["recovered", "recovered"]
+            assert session.version == session.generation("zzz") == 1
+            assert session.generation("hsr") == 0
 
     asyncio.run(run())
-    assert probes == 1
     assert sum(c["method"] == "login.confirm" for c in port.calls) == 1
 
 
-@pytest.mark.parametrize("kind", ["workspace", "unexpected"])
-def test_failed_recovery_does_not_publish_new_session_version(tmp_path, kind):
-    from hoyo_roster.errors import OperationError, WorkspaceError
+def test_confirmed_but_still_expired_game_does_not_invalidate_peer_generations(tmp_path):
+    from hoyo_roster.errors import AuthenticationRecoveryFailed, AuthenticationRequired
     from hoyo_roster.game_runtime import stops_account
+    from hoyo_roster.progress import GameProgress
 
     async def check():
-        if kind == "workspace":
-            raise WorkspaceError("RECOVERY_REQUIRED")
-        raise RuntimeError("synthetic private detail")
+        raise AuthenticationRequired()
 
     async def run():
         async with SessionService(FakePort().client(), tmp_path / "runtime") as session:
-            with pytest.raises((OperationError, WorkspaceError)) as caught:
-                await session.recover(verify_current=check)
-            error = caught.value
-            code = error.code if isinstance(error, OperationError) else str(error)
-            assert stops_account(error, code)
-            assert code == ("RECOVERY_REQUIRED" if kind == "workspace" else "AUTH_RECOVERY_FAILED")
-            assert "synthetic private" not in str(error)
-            assert session.version == 0 and session.handoff is None
+            with pytest.raises(AuthenticationRecoveryFailed) as caught:
+                await session.ensure_authenticated(GameProgress("zzz"), probe=check)
+            assert not stops_account(caught.value, caught.value.code)
+            assert session.generation("genshin") == session.generation("hsr") == 0
 
     asyncio.run(run())
 

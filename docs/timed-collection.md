@@ -43,7 +43,7 @@ console.log(await workflow.advance(browser));
 | PREPARING | CONTINUE | 源码状态、授权更新、安装检查/修复、固定 runtime |
 | WAITING_BROWSER | ATTACH_BROWSER | 等待实际浏览器；已附加时返回 CONTINUE |
 | COLLECTING | CONTINUE | 同一 worker 执行各游戏身份、双轮、校验、原子保存 |
-| WAITING_LOGIN | CONFIRM_LOGIN | 挂起在人工登录；使用当前 opaque attempt 回复 |
+| WAITING_LOGIN | CONFIRM_LOGIN | `question.game` 指示待登录的游戏；使用 `question.attempt` 回复。`canAdvanceWhileWaiting` 为真时可继续推进其他游戏 |
 | VERIFYING | CONTINUE | 验证快照哈希、字段、身份和当前尝试的复核记录 |
 | REPORTING | CONTINUE | 自动生成本机结构化及 Markdown 报告 |
 | SUCCEEDED | DONE | worker 已关闭、设置恢复、验证与报告均完成 |
@@ -53,9 +53,9 @@ console.log(await workflow.advance(browser));
 
 每次只调用 `await workflow.advance(browser)`，控制器选择阶段；不再另外启动分析命令。浏览器已附加且前台预算充足时，准备完成后立即开始采集。采集阶段在一个主动调用里连续推进，最多 180 秒启动预算，并发时约每十秒记录进度，调用结束前收拢最长45秒的在途来源，完成后自动验证和报告。测试桌面采用 270 秒工具超时。主动调用返回后不继续浏览器工作。不得仅后台等待 worker completion；不得用两个任务绕过浏览器占用、共享锁或来源节流。
 
-准备阶段会验证 runtimeRoot 的私有权限并实际写入、清理一个临时文件。若返回 RUNTIME_NOT_WRITABLE，恢复同一路径的写权限后可用同一工作流的 retry 重新预检。各游戏核验自己的身份后独立开始采集。单个游戏出现认证错误时，先在原会话复核该游戏。确认共享登录失效后，收拢在途读取，统一登录并复查固定身份。随后按原调度模式继续，未提交的游戏重做双轮。
+准备阶段会验证 runtimeRoot 的私有权限并实际写入、清理一个临时文件。若返回 RUNTIME_NOT_WRITABLE，恢复同一路径的写权限后可用同一工作流的 retry 重新预检。各游戏核验自己的身份后独立开始采集。单个游戏出现认证错误时，先在原会话复核该游戏，仍未登录才打开它的官网页面。一次只展示一个确认，后续游戏在重新核验后按需登录。等待期间已有有效身份的游戏可以继续采集。
 
-遇到登录即返回 `question`。用户在官方页面处理全部凭据和验证，并对当前 `question.attempt` 明确确认后，调用 `await workflow.answerLogin("completed", question.attempt)`。尚未完成时提交 `waiting`，保留相同问题。取消调用 `await workflow.cancel()`。详见 [Skill](../.agents/skills/local-roster/SKILL.md)。控制器拒绝错误尝试标识、换浏览器及并行 `advance`。收尾关闭本次创建的辅助采集页并恢复临时视口，保留共享浏览器和主页面。
+遇到登录即返回 `question`。用户在官方页面处理全部凭据和验证，并对当前 `question.attempt` 明确确认后，在当前前台调用结束时调用 `await workflow.answerLogin("completed", question.attempt)`。尚未完成时提交 `waiting`，保留相同问题。返回 `canAdvanceWhileWaiting: true` 时继续调用 `await workflow.advance(browser, { launchMs: 10000 })`，在相同确认下推进其他游戏。取消调用 `await workflow.cancel()`。详见 [Skill](../.agents/skills/local-roster/SKILL.md)。控制器拒绝错误尝试标识、换浏览器及并行 `advance`。收尾关闭本次创建的辅助采集页并恢复临时视口，保留共享浏览器和主页面。
 
 ## 持久化与恢复
 

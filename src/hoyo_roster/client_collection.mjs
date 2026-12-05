@@ -70,7 +70,8 @@ export async function recordCollection(host, task, directory, version, parallelG
           } });
         if (status.done) await finish();
         return { done: status.done, code: status.code, errorCode: status.errorCode,
-          question: status.question, gameStates: status.gameStates, window, progress: fixedProgress(status.events.slice(previous)).slice(-6) };
+          question: status.question, canAdvanceWhileWaiting: status.canAdvanceWhileWaiting,
+          gameStates: status.gameStates, window, progress: fixedProgress(status.events.slice(previous)).slice(-6) };
       } catch (error) {
         task.cancel();
         try { await finish(); } catch { /* Original failure remains authoritative. */ }
