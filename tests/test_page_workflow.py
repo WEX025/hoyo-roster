@@ -399,6 +399,34 @@ def test_zzz_only_explicit_empty_engine_can_become_null():
         normalize_zzz(raw)
 
 
+@pytest.mark.parametrize(
+    ("skill_text", "mindscape"),
+    [
+        ("07\n11\n12", None),
+        ("意象影画04已激活，除核心技外所有技能等级和方案推荐等级+LV. 2\n07", 4),
+        ("意象影画06已激活，除核心技外所有技能等级和方案推荐等级+LV. 4\n07", 6),
+        ("意象影画04已激活\n意象影画06已激活\n07", None),
+        ("意象影画03未激活\n07", None),
+    ],
+)
+def test_zzz_mindscape_is_derived_only_from_a_unique_activation_hint(skill_text, mindscape):
+    raw = {
+        "name": "A",
+        "display_name": "A",
+        "current_weapon": "当前音擎\nSynthetic",
+        "current_skills": f"当前技能等级\n{skill_text}",
+        "current_discs": "当前装备驱动盘\n尚未装备驱动盘",
+    }
+    normalized = {**raw, "mindscape": mindscape}
+    assert normalize_zzz(raw) == normalized
+    assert normalize_zzz(raw, stored=True) == normalized
+    assert normalize_zzz(normalized, stored=True) == normalized
+    with pytest.raises(SourceDataInvalid):
+        normalize_zzz({**normalized, "mindscape": 0}, stored=True)
+    with pytest.raises(SourceDataInvalid):
+        normalize_zzz(normalized)
+
+
 def test_atomic_page_save_failure_preserves_old_snapshot(tmp_path, monkeypatch):
     port = PagePort()
     assert cli.main(arguments(tmp_path, "--game", "genshin"), client=port.client()) == 0
