@@ -161,7 +161,7 @@ class PagePort(FakePort):
                         "game": game,
                         "url": {"genshin": GENSHIN_PAGE, "zzz": ZZZ_PAGE, "hsr": HSR_PAGE}[game],
                     },
-                    "evidence": {"surface": surface, "generation": self.generation},
+                    "evidence": {"surface": surface, "generation": self.game_generations[game]},
                 }
         return {
             "version": 1,

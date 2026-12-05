@@ -20,19 +20,12 @@ from .errors import (
     WorkspaceError,
     ClientProtocolError,
 )
+from .models import PAGE_GAMES
 from .login import login
 from .request_gate import RequestGate
 from .storage.common import secure_private_directory, MetadataError
 
 MODULE_ROOT = Path(__file__).resolve().parent
-
-
-class ParallelRecoveryRequired(Exception):
-    """Quiesce peer readers before entering shared login for this session version."""
-
-    def __init__(self, version):
-        super().__init__()
-        self.version = version
 
 
 def runtime_scope(value: Path | None = None) -> Path:
@@ -67,16 +60,17 @@ class SessionService:
         self.client = client
         self.root = root
         self.version = 0
-        self.handoff = None
-        # The host advances on human confirmation. version advances after identity verification.
-        self.browser_generation = 0
+        self._generations = dict.fromkeys(PAGE_GAMES, 0)
         self._auth_lock = asyncio.Lock()
-        self._pending_login = False
-        self._recovery_failed = False
+        self._verification_lock = asyncio.Lock()
         self._checks = {}
+        self._pinned_versions = {}
+        self._verified_versions = {}
+        self._finished = {}
+        self._account_failure = None
+        self._identity_changed = asyncio.Event()
         self._lock = None
         self.parallel = False
-        self._collection_login = False
 
     async def __aenter__(self):
         # Prove a real host connection before selecting any private runtime paths.
@@ -94,35 +88,40 @@ class SessionService:
         # The host owns browser/page retention even on cancellation or failure.
         self._lock.__exit__(*exc)
 
+    def generation(self, game):
+        return self._generations[game]
+
+    def stop_account(self, error):
+        if self._account_failure is None:
+            self._account_failure = error
+            self._signal_identity_change()
+
+    def check_account(self):
+        if self._account_failure is not None:
+            raise self._account_failure
+
     async def call_source(self, method, params, *, generation):
-        if generation != self.browser_generation:
+        self.check_account()
+        game = params["game"]
+        if generation != self.generation(game):
             raise AuthenticationRequired()
         result = await self.client.call(method, {**params, "generation": generation})
-        if generation != self.browser_generation:
+        self.check_account()
+        if generation != self.generation(game):
             raise AuthenticationRequired()
         return result
 
-    async def identity(self, check, *, probe=None):
+    async def identity(self, progress, check, *, probe):
         """Let each game supply its official identity reader."""
-        version = self.version
         try:
-            try:
-                return await check()
-            except AuthenticationRequired:
-                return await self.ensure_authenticated(
-                    version,
-                    probe=probe or check,
-                    verify_current=check,
-                    allow_login=not (self.parallel and version > 0),
-                )
-        except (OperationError, WorkspaceError) as error:
-            if self.parallel and self.version:
-                error.stop_account = True
-            raise
+            return await check()
+        except AuthenticationRequired:
+            return await self.ensure_authenticated(progress, probe=probe, verify_current=check)
 
-    async def collect(self, game, read):
+    async def collect(self, progress, read):
         """Restart only this game's unfinished transaction after local verification."""
-        start_version = self.version
+        game = progress.game
+        start_generation = self.generation(game)
         locally_restarted = False
         expected, check = self._checks[game]
 
@@ -131,99 +130,111 @@ class SessionService:
                 raise WrongAccount()
 
         while True:
-            version = self.version
+            generation = self.generation(game)
             try:
                 return await read()
             except AuthenticationRequired:
                 await self.ensure_authenticated(
-                    version, probe=probe, allow_login=version == start_version
+                    progress, probe=probe, allow_login=generation == start_generation
                 )
-                if self.version == version and locally_restarted:
+                if self.generation(game) == generation and locally_restarted:
                     # The official identity is healthy but this source still denies access.
                     raise ClientSourceUnavailable() from None
-                locally_restarted = self.version == version
+                locally_restarted = self.generation(game) == generation
+                progress.update("COLLECTING")
                 print("AUTH_RECOVERY=RESTART_CURRENT_GAME", flush=True)
 
-    async def ensure_authenticated(
-        self, observed_version, *, probe, verify_current=None, allow_login=True
-    ):
-        """One same-session probe. Only confirmed expiry can interrupt another game."""
-        if self.parallel:
-            # The coordinator drains every reader before it can publish a new version.
-            if self._recovery_failed:
-                raise AuthenticationRecoveryFailed()
-            if self._pending_login:
-                raise ParallelRecoveryRequired(self.version)
-            if observed_version != self.version:
-                return await verify_current() if verify_current is not None else None
-            try:
-                result = await probe()
-            except AuthenticationRequired:
-                if not self._pending_login and (not allow_login or self._collection_login):
-                    raise AuthenticationRecoveryFailed() from None
-                self._pending_login = True
-            else:
-                if not self._pending_login:
-                    return result
-            raise ParallelRecoveryRequired(observed_version)
+    async def ensure_authenticated(self, progress, *, probe, verify_current=None, allow_login=True):
+        """Serialize prompts, leaving all other game reads in the shared browser active."""
+        observed_version = self.version
+        try:
+            return await probe()
+        except AuthenticationRequired:
+            pass
 
+        progress.update("WAITING_LOGIN")
         async with self._auth_lock:
-            if self._recovery_failed:
-                raise AuthenticationRecoveryFailed()
-            if observed_version == self.version:
+            self.check_account()
+            if observed_version != self.version:
+                progress.update("CHECKING_IDENTITY")
                 try:
                     return await probe()
                 except AuthenticationRequired:
-                    if not allow_login or self._collection_login:
-                        raise AuthenticationRecoveryFailed() from None
-            return await self._login_or_reuse(observed_version, verify_current)
-
-    async def resume_after_drain(self, observed_version, *, startup):
-        if startup and observed_version == self.version and self.version > 0:
-            raise AuthenticationRecoveryFailed()
-        await self.recover(observed_version=observed_version)
-        if not startup:
-            self._collection_login = True
-
-    async def recover(self, verify_current=None, *, observed_version=None):
-        """Serialize the handoff and publish its version only after identities match."""
-        version = self.version if observed_version is None else observed_version
-        async with self._auth_lock:
-            if self.parallel and version == self.version:
-                raise ParallelRecoveryRequired(version)
-            return await self._login_or_reuse(version, verify_current)
-
-    async def _login_or_reuse(self, version, verify_current):
-        if self._recovery_failed:
-            raise AuthenticationRecoveryFailed()
-        try:
-            if version != self.version:
-                return await verify_current() if verify_current is not None else None
-            handoff = await login(self.client)
+                    pass
+            if not allow_login:
+                raise AuthenticationRecoveryFailed()
+            progress.update("WAITING_LOGIN")
+            game = progress.game
+            try:
+                handoff = await login(self.client, game)
+            except OperationError as error:
+                error.stop_account = True
+                raise
             if handoff.session is not self.client or not handoff.user_confirmed:
                 raise ClientProtocolError()
-            self.browser_generation += 1
-            for expected, check in self._checks.values():
-                if await check() != expected:
-                    raise WrongAccount()
-            current = await verify_current() if verify_current is not None else None
-        except (OperationError, WorkspaceError) as error:
-            self._recovery_failed = True
-            error.stop_account = True
-            raise
-        except asyncio.CancelledError:
-            self._recovery_failed = True
-            raise
-        except Exception:
-            self._recovery_failed = True
-            raise AuthenticationRecoveryFailed() from None
-        self._pending_login = False
-        self.handoff = handoff
-        self.version = self.browser_generation
-        return current
+            self._generations[game] += 1
+            self.version += 1
+            self._signal_identity_change()
+            progress.update("CHECKING_IDENTITY")
+            await self.verify_finished()
+            try:
+                return await (verify_current or probe)()
+            except AuthenticationRequired:
+                raise AuthenticationRecoveryFailed() from None
+
+    async def recover(self, game=None):
+        if self.parallel:
+            raise ClientProtocolError()
+        await login(self.client, game)
+
+    async def verify_finished(self, *, include_failed=False):
+        async with self._verification_lock:
+            version = self.version
+            for game in PAGE_GAMES:
+                if (
+                    game in self._finished
+                    and (include_failed or self._finished[game])
+                    and game in self._checks
+                    and self._verified_versions[game] < version
+                ):
+                    expected, check = self._checks[game]
+                    if await check() != expected:
+                        raise WrongAccount()
+                    self.note_identity(game, version)
+
+    async def check_before_write(self, game):
+        """A newly pinned identity must agree with the identities pinned before login."""
+        while True:
+            self.check_account()
+            version = self.version
+            if not version or self._pinned_versions[game] < version:
+                return
+            stale = {
+                other for other, pinned in self._pinned_versions.items()
+                if pinned < version and self._verified_versions[other] < version
+            }
+            if not stale:
+                return
+            if stale & self._finished.keys():
+                await self.verify_finished(include_failed=True)
+            else:
+                await self._identity_changed.wait()
+
+    def _signal_identity_change(self):
+        self._identity_changed.set()
+        self._identity_changed = asyncio.Event()
+
+    def finish_game(self, game, *, success):
+        self._finished[game] = success
+        self._signal_identity_change()
+
+    def note_identity(self, game, version):
+        self._verified_versions[game] = version
+        self._signal_identity_change()
 
     def pin(self, game, roles, check):
         previous = self._checks.get(game)
         if previous is not None and previous[0] != roles:
             raise WrongAccount()
         self._checks[game] = (roles, check)
+        self._pinned_versions.setdefault(game, self.version)

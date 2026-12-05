@@ -2,7 +2,7 @@
 
 import asyncio
 
-from .auth import SessionService, ParallelRecoveryRequired
+from .auth import SessionService
 from .client import ClientSession
 from .errors import OperationError, ClientBrowserRequired, WorkspaceError
 from .user_workspace import direct_configuration
@@ -19,17 +19,24 @@ async def execute_game(args, session, progress):
     try:
         result = await collector.run(args, session, progress)
     except OperationError as error:
+        stop = stops_account(error, error.code)
+        if stop:
+            session.stop_account(error)
         result = GameResult(
             game,
             "FAIL",
             error_code=error.code,
-            stop_account=stops_account(error, error.code),
+            stop_account=stop,
             missing_sources=getattr(error, "missing_sources", ()),
         )
     except WorkspaceError as error:
+        stop = stops_account(error, str(error))
+        if stop:
+            session.stop_account(error)
         result = GameResult(
-            game, "FAIL", error_code=str(error), stop_account=stops_account(error, str(error))
+            game, "FAIL", error_code=str(error), stop_account=stop
         )
+    session.finish_game(game, success=not result.failed)
     state = (
         "FAILED" if result.failed else ("VERIFIED" if args.operation == "discover" else "COMPLETED")
     )
@@ -37,58 +44,30 @@ async def execute_game(args, session, progress):
     return result
 
 
-async def parallel_attempt(args, session, remaining, completed):
-    session.parallel = True
-    tasks = {
-        asyncio.create_task(execute_game(args, session, progress)): progress
-        for progress in remaining
-    }
-    pending = set(tasks)
-    recovery = None
-    try:
-        while pending:
-            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-            for task in done:
-                try:
-                    completed[tasks[task].game] = task.result()
-                except ParallelRecoveryRequired as error:
-                    recovery = error
-            if any(r.stop_account for r in completed.values()) or recovery is not None:
-                break
-    finally:
-        for task in pending:
-            task.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
-        try:
-            drain = getattr(session.client.port, "drain", None)
-            if drain is not None:
-                await drain()
-        finally:
-            session.parallel = False
-    if recovery is not None and not any(r.stop_account for r in completed.values()):
-        startup = all(progress.state != "COLLECTING" for progress in remaining)
-        for progress in remaining:
-            if progress.game not in completed:
-                progress.update("WAITING_LOGIN")
-        return recovery.version, startup
-    return None
-
-
 async def parallel_games(args, session, games):
     print("COLLECTION_MODE=PARALLEL", flush=True)
+    session.parallel = True
+    pending = {
+        asyncio.create_task(execute_game(args, session, progress)) for progress in games.values()
+    }
     completed = {}
     try:
-        while True:
-            remaining = [progress for game, progress in games.items() if game not in completed]
-            recovery = await parallel_attempt(args, session, remaining, completed)
-            if recovery is None:
-                break
-            print("PARALLEL_RECOVERY=QUIESCED", flush=True)
-            version, startup = recovery
-            await session.resume_after_drain(version, startup=startup)
-            for progress in remaining:
-                if progress.game not in completed:
-                    print(f"PAGE_RESTART={progress.game}", flush=True)
+        try:
+            while pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    result = task.result()
+                    completed[result.game] = result
+                if any(result.stop_account for result in completed.values()):
+                    break
+        finally:
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            session.parallel = False
+            drain = getattr(session.client.port, "drain", None)
+            if drain is not None:
+                await drain(exclude_login=True)
     except BaseException:
         for result in completed.values():
             result.report(finalized=False)
@@ -137,7 +116,7 @@ async def run_task(args, client=None):
     try:
         async with SessionService(client, args.runtime_root) as session:
             if args.operation == "login":
-                await session.recover()
+                await session.recover(args.game if not all_games else None)
                 print("LOGIN_STATUS=USER_CONFIRMED", flush=True)
                 return 0
             progress = {game: GameProgress(game) for game in games}
@@ -158,6 +137,8 @@ async def run_task(args, client=None):
                     results.append(result)
                     if result.stop_account:
                         break
+            if not any(result.stop_account for result in results):
+                await session.verify_finished()
     except BaseException:
         for result in results:
             result.report(finalized=False)

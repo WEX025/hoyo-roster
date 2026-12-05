@@ -48,9 +48,11 @@ async function ensureDependencies(python, options, directory) {
 
 export function createWorkflowDriver({ directory, control, startSession, initial }) {
   let data = initial, session = null, browser = null, inFlight = null, cancelling = false, progress = [];
+  let canAdvanceWhileWaiting = false;
   const view = () => ({ ...data.status,
     nextAction: data.status.state === "WAITING_BROWSER" && browser ? "CONTINUE" : data.status.nextAction,
     progress,
+    ...(data.status.state === "WAITING_LOGIN" && canAdvanceWhileWaiting ? { canAdvanceWhileWaiting: true } : {}),
     gameStates: session?.gameStates?.() ?? data.status.gameStates,
     ...(data.status.state === "SUCCEEDED" ? { report: { json: join(directory, "report/summary.json"), markdown: join(directory, "report/summary.md") } } : {}) });
   const call = async (action, extra = {}) => { data = await control(action, extra); return data; };
@@ -80,9 +82,11 @@ export function createWorkflowDriver({ directory, control, startSession, initial
           if (remaining <= 0) return view();
           const state = await session.advance({ launchMs: remaining });
           progress = state.progress ?? [];
+          canAdvanceWhileWaiting = state.canAdvanceWhileWaiting === true;
           if (cancelling) { await call("cancel", { gameStates: session?.gameStates?.() }); return view(); }
           if (state.done) await call("finish");
-          else await call("observe", { attempt: state.question?.attempt ?? null, gameStates: session.gameStates?.() });
+          else await call("observe", { attempt: state.question?.attempt ?? null,
+            loginGame: state.question?.game, gameStates: session.gameStates?.() });
         }
         if (cancelling) { await call("cancel", { gameStates: session?.gameStates?.() }); return view(); }
         if (data.status.state === "VERIFYING") await call("verify");
