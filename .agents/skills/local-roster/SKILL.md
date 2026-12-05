@@ -19,7 +19,7 @@ Windows worker scheduling uses the package's IOCP pipe loop through `platform_io
 | --- | --- |
 | CONTINUE | Immediately call the same `advance` in the next active call; do not run separate analysis commands |
 | ATTACH_BROWSER | Obtain the current supported browser object and pass it to `advance` |
-| CONFIRM_LOGIN | Ask the login question below, preserving the exact opaque `question.attempt` |
+| CONFIRM_LOGIN | Name `question.game` and ask once for `question.attempt`. Continue foreground calls while `canAdvanceWhileWaiting` is true |
 | DONE | Report the generated report and actual partial counts. The snapshots are under this run's `results/page-observations-v1/` |
 | STOP | Report the fixed error/cancellation; do not claim success or blindly retry |
 
@@ -27,7 +27,7 @@ Windows worker scheduling uses the package's IOCP pipe loop through `platform_io
 
 Proactively ask once for each new `question.attempt`: 已完成登录 / 尚未完成 / 取消. The user handles phone, OTP, QR, agreements, image verification and submission in the official page. Do not request or enter credentials, send SMS, check agreements or read login input values. After explicit completion for THIS attempt, call `await workflow.answerLogin("completed", question.attempt)` and continue. If already confirmed for this attempt, use that confirmation without another prompt. A later attempt needs fresh confirmation. Elapsed time is never confirmation.
 
-For 尚未完成 call `answerLogin("waiting", question.attempt)` and wait for user input; this retains the suspended question and does not produce repeated prompts. For cancellation call `await workflow.cancel()`. The workflow retains the shared browser; login confirmation alone does not finish collection.
+For 尚未完成 call `answerLogin("waiting", question.attempt)` to keep the same question. While `canAdvanceWhileWaiting` is true, use `await workflow.advance(browser, { launchMs: 10000 })` in each active foreground call to collect the other games. Apply a user's login reply after the current call returns. When no games can advance, wait for the reply. For cancellation call `await workflow.cancel()`.
 
 ## Recovery and delivery
 

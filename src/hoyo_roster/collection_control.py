@@ -201,12 +201,16 @@ def dispatch(request):
             if value["state"] not in {"COLLECTING", "WAITING_LOGIN"}:
                 raise WorkspaceError("WORKFLOW_TRANSITION_INVALID")
             attempt = request.get("attempt")
+            game = request.get("loginGame")
+            if game is not None and (attempt is None or game not in PAGE_GAMES):
+                raise WorkspaceError("WORKFLOW_STATE_INVALID")
             with store.edit() as current:
                 question = (
                     {
                         "attempt": f"{current['attempts'][-1]['number']}:{attempt}",
                         "question": "请在官方页面自行完成登录，然后确认是否已完成。",
                         "options": ["已完成登录", "尚未完成", "取消"],
+                        **({"game": game} if game else {}),
                     }
                     if attempt is not None
                     else None

@@ -360,6 +360,44 @@ async function syntheticWorker(temporary, code) {
   await writeFile(join(temporary,"hoyo_roster","__main__.py"),code);
 }
 
+test("a worker account failure closes an outstanding game login without a manual reply", {timeout:12000}, async () => {
+  const temporary = await realpath(await mkdtemp(join(tmpdir(), "hoyo-abandoned-login-")));
+  let task;
+  try {
+    await syntheticWorker(temporary, [
+      "import json, sys",
+      "def send(value): print(json.dumps(value), flush=True)",
+      "def request(i, session, method, params):",
+      "    send(dict(version=1, id=i, session=session, method=method, params=params))",
+      "request(1, None, 'session.attach', {})",
+      "session = json.loads(input())['session']",
+      "request(2, session, 'login.open', dict(game='genshin'))",
+      "page = json.loads(input())['result']['page']",
+      "send(dict(event='report', line='GAME_STATE=genshin:WAITING_LOGIN'))",
+      "request(3, session, 'login.confirm', dict(page=page, question='Finished?'))",
+      "request(4, session, 'source.read', dict(game='zzz', source='page:identity', params={}))",
+      "assert json.loads(input())['id'] == 4",
+      "send(dict(event='report', line='ERROR_CODE=WRONG_ACCOUNT'))",
+      "send(dict(event='end', code=1))",
+      "sys.exit(1)",
+    ].join("\n"));
+    const host = createClientHost(browserFixture().browser, {
+      readSource: async () => ({ json: "{}", origin: {}, evidence: {} }),
+    });
+    task = host.startTask({ python, cwd: temporary });
+    await pumpUntil(task, () => host.pendingQuestion()?.game === "genshin");
+    await pumpUntil(task, () => task.status().done);
+    const result = await task.completion;
+    assert.equal(result.code, 1);
+    assert.equal(result.errorCode, null);
+    assert.ok(result.events.includes("ERROR_CODE=WRONG_ACCOUNT"));
+    assert.equal(host.pendingQuestion(), null);
+  } finally {
+    if (task && !task.status().done) { task.cancel(); await task.completion; }
+    await rm(temporary, { recursive: true, force: true });
+  }
+});
+
 test("three page lanes can be active while actual starts remain staggered", {timeout:12000}, async () => {
   const temporary = await realpath(await mkdtemp(join(tmpdir(), "hoyo-three-lanes-")));
   const starts = new Map(), ends = [];

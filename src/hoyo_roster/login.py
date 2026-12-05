@@ -17,8 +17,9 @@ class LoginHandoff:
     user_confirmed: bool = True
 
 
-async def login(session: ClientSession) -> LoginHandoff:
-    opened = await session.call("login.open", {"url": LOGIN_URL})
+async def login(session: ClientSession, game: str | None = None) -> LoginHandoff:
+    target = {"game": game} if game is not None else {"url": LOGIN_URL}
+    opened = await session.call("login.open", target)
     if (
         not isinstance(opened, dict)
         or set(opened) != {"page"}

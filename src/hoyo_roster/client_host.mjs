@@ -5,7 +5,11 @@ import { isAbsolute } from "node:path";
 import { pageBatchLimits, pageRoundSource, pageSourceNames } from "./client_page.mjs";
 
 const PAGE_GAMES = ["genshin", "zzz", "hsr"];
-const LOGIN_URL = "https://act.mihoyo.com/ys/event/calculator/index.html#/character";
+const LOGIN_PAGES = Object.freeze({
+  genshin: "https://act.mihoyo.com/ys/event/calculator/index.html#/character",
+  zzz: "https://act.mihoyo.com/zzz/gt/character-builder-h/index.html#/",
+  hsr: "https://act.mihoyo.com/sr/event/cultivation-tool/index.html",
+});
 const SOURCES = Object.freeze({
   genshin: new Set(pageSourceNames),
   hsr: new Set([...pageSourceNames, pageRoundSource]),
@@ -52,10 +56,10 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
     }
   }
   const session = randomBytes(16).toString("hex");
-  let generation = 0;
-  let pageReads = new AbortController();
+  const generations = Object.fromEntries(PAGE_GAMES.map(game => [game, 0]));
   const lifetime = new AbortController();
   let loginPage = null;
+  let openingLogin = false;
   let attached = false;
   let pending = null;
   let sequence = 0;
@@ -115,9 +119,11 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
     const current = pending;
     try { await retainPage(current.page); }
     catch (error) {
-      if (pending === current) pending = null;
-      loginPage = null;
-      current.reject(error);
+      if (pending === current) {
+        pending = null;
+        loginPage = null;
+        current.reject(error);
+      }
     }
   }
 
@@ -129,12 +135,6 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
         ...(pageRoundReader ? { page_round_reader: true } : {}) };
     }
     if (!attached) throw failure("CLIENT_PROTOCOL_ERROR");
-    if (method === "source.read" && Object.hasOwn(params, "generation")) {
-      if (!Number.isSafeInteger(params.generation) || params.generation < 0 || params.generation > generation) {
-        throw failure("CLIENT_PROTOCOL_ERROR");
-      }
-      if (params.generation < generation) throw failure("AUTHENTICATION_REQUIRED");
-    }
     if (method === "source.check") {
       if (Object.keys(params).sort().join(",") !== "game,sources" || !Object.hasOwn(SOURCES, params.game) ||
           !Array.isArray(params.sources) || !params.sources.length ||
@@ -146,34 +146,41 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
       let available = [...supported[params.game]];
       if (checkSources !== null) {
         available = await invoke(() => checkSources({ browser, signal: lifetime.signal,
-          game: params.game, sources: params.sources, generation }));
+          game: params.game, sources: params.sources, generation: generations[params.game] }));
         if (!Array.isArray(available) || new Set(available).size !== available.length ||
             available.some(name => !supported[params.game].has(name))) throw failure("CLIENT_PROTOCOL_ERROR");
       }
       return { available: params.sources.filter(name => available.includes(name)) };
     }
     if (method === "login.open") {
-      if (params.url !== LOGIN_URL || Object.keys(params).length !== 1 || loginPage) {
+      const targeted = typeof params.game === "string" && Object.hasOwn(LOGIN_PAGES, params.game);
+      if ((!targeted && params.url !== LOGIN_PAGES.genshin) || Object.keys(params).length !== 1 || loginPage || openingLogin) {
         throw failure("CLIENT_PROTOCOL_ERROR");
       }
-      const tabs = await invoke(() => browser.tabs.list());
-      const found = tabs.find(t => {
-        try {
-          const u = new URL(t.url);
-          return u.origin === "https://act.mihoyo.com" &&
-            u.pathname === "/ys/event/calculator/index.html";
-        } catch { return false; }
-      });
-      const page = await invoke(() => found ? browser.tabs.get(found.id) : browser.tabs.new());
-      if (!found) await invoke(() => page.goto(LOGIN_URL));
-      await invoke(() => page.markHandoff());
-      const capabilities = await invoke(() => browser.capabilities?.list?.() ?? []);
-      if (capabilities.some(c => c.id === "visibility")) {
-        const visibility = await invoke(() => browser.capabilities.get("visibility"));
-        await invoke(() => visibility.set(true));
+      openingLogin = true;
+      try {
+        const game = targeted ? params.game : null;
+        const url = new URL(LOGIN_PAGES[game ?? "genshin"]);
+        const tabs = await invoke(() => browser.tabs.list());
+        const found = tabs.find(t => {
+          try {
+            const u = new URL(t.url);
+            return u.origin === url.origin && u.pathname === url.pathname;
+          } catch { return false; }
+        });
+        const page = await invoke(() => found ? browser.tabs.get(found.id) : browser.tabs.new());
+        if (!found) await invoke(() => page.goto(url.href));
+        await invoke(() => page.markHandoff());
+        const capabilities = await invoke(() => browser.capabilities?.list?.() ?? []);
+        if (capabilities.some(c => c.id === "visibility")) {
+          const visibility = await invoke(() => browser.capabilities.get("visibility"));
+          await invoke(() => visibility.set(true));
+        }
+        loginPage = { page, game, attempt: randomBytes(16).toString("hex") };
+        return { page: loginPage.attempt };
+      } finally {
+        openingLogin = false;
       }
-      loginPage = { page, attempt: randomBytes(16).toString("hex") };
-      return { page: loginPage.attempt };
     }
     if (method === "login.confirm") {
       if (!loginPage || loginPage.attempt !== params.page || pending ||
@@ -195,22 +202,22 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
       }
       if (readSource === null) throw failure("SOURCE_ADAPTER_MISSING");
       if (!supported[params.game].has(params.source)) throw failure("CLIENT_SOURCE_UNAVAILABLE");
+      const generation = generations[params.game];
+      if (Object.hasOwn(params, "generation")) {
+        if (!Number.isSafeInteger(params.generation) || params.generation < 0 || params.generation > generation) {
+          throw failure("CLIENT_PROTOCOL_ERROR");
+        }
+        if (params.generation < generation) throw failure("AUTHENTICATION_REQUIRED");
+      }
       const recheck = Object.hasOwn(params, "recheck");
       if (recheck && (params.source !== "page:identity" || params.recheck !== true ||
           params.generation !== generation)) throw failure("CLIENT_PROTOCOL_ERROR");
-      const sharedPage = concurrentGames;
-      const signal = sharedPage ? AbortSignal.any([lifetime.signal, pageReads.signal]) : lifetime.signal;
+      const signal = lifetime.signal;
       signal.throwIfAborted();
-      let result;
-      try {
-        result = await invoke(() => readSource({ browser, signal, lifetimeSignal: lifetime.signal,
-          game: params.game, source: params.source, params: params.params, generation, recheck,
-          parallelPages: sharedPage }));
-        signal.throwIfAborted();
-      } catch (error) {
-        if (sharedPage && recheck && error.code === "AUTHENTICATION_REQUIRED") pageReads.abort(error);
-        throw error;
-      }
+      const result = await invoke(() => readSource({ browser, signal, lifetimeSignal: signal,
+        game: params.game, source: params.source, params: params.params, generation, recheck,
+        parallelPages: concurrentGames }));
+      signal.throwIfAborted();
       if (!result || typeof result.json !== "string" ||
           !Object.hasOwn(result, "evidence") || !Object.hasOwn(result, "origin") || Object.keys(result).length !== 3) {
         throw failure("CLIENT_PROTOCOL_ERROR");
@@ -222,8 +229,8 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
 
   const host = {
     async exchange(message) {
-      const lane = concurrentGames && ["source.read", "source.check"].includes(message?.method)
-        ? message?.params?.game : null;
+      const lane = !concurrentGames ? null : message?.method === "login.confirm" ? loginPage?.game :
+        ["source.read", "source.check", "login.open"].includes(message?.method) ? message?.params?.game : null;
       const valid = message && message.version === 1 && Number.isSafeInteger(message.id) &&
         message.id === sequence + 1 && typeof message.method === "string" &&
         message.params && typeof message.params === "object" && !Array.isArray(message.params) &&
@@ -247,6 +254,7 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
 
     pendingQuestion() {
       return pending ? { attempt: pending.attempt, question: pending.question,
+        ...(pending.game ? { game: pending.game } : {}),
         options: ["已完成登录", "尚未完成", "取消"] } : null;
     },
 
@@ -266,8 +274,7 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
       pending = null;
       if (answer !== "waiting") loginPage = null;
       if (answer === "completed") {
-        generation++;
-        pageReads = new AbortController();
+        for (const game of current.game ? [current.game] : PAGE_GAMES) generations[game]++;
       }
       current.resolve(answer);
     },
@@ -350,6 +357,7 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
       let streamEnded = false;
       let incoming = Buffer.alloc(0);
       const inFlight = new Set();
+      let loginFlight = null;
       let lastSourceStart = -Infinity, lastPageGame = null;
       let pumping = false;
       let killTimer = null;
@@ -397,10 +405,19 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
           if (state && Object.hasOwn(gameStates, state[1])) {
             gameStates[state[1]] = state[2];
             if (state[2] !== "COLLECTING") notifyCharacters(state[1], state[2] === "COMPLETED" ? "COMMITTED" : "RESET");
+            wakeQueue();
           }
           if (events.length < 2048) events.push(message.line);
         } else if (message?.event === "end" && Object.keys(message).sort().join(",") === "code,event" &&
-                   Number.isInteger(message.code) && message.code >= 0 && message.code <= 255 && !requests.length && !active) {
+                   Number.isInteger(message.code) && message.code >= 0 && message.code <= 255) {
+          if (requests.length || active) {
+            // A failed worker can exit while its cancelled human confirmation is still pending.
+            const onlyConfirmation = message.code !== 0 && (!active || (active === 1 && loginFlight)) &&
+              requests.every(({ message: request }) => request.method === "login.confirm");
+            if (!onlyConfirmation) { stop("CLIENT_PROTOCOL_ERROR"); return; }
+            requests.length = 0;
+            abort("CLIENT_BROWSER_UNAVAILABLE");
+          }
           endedCode = message.code;
           streamEnded = true;
           child.stdin.end();
@@ -452,9 +469,12 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
         }
         resolve({ code: exitCode, errorCode, crossGameIntervalMs, gameStates: { ...gameStates }, events: [...events] });
       }));
+      const canAdvanceWhileWaiting = () => Boolean(pending && concurrentGames &&
+        Object.values(gameStates).some(state => ["PENDING", "CHECKING_IDENTITY", "COLLECTING"].includes(state)));
       const status = () => ({ done: exitCode !== null, code: exitCode, errorCode,
         question: host.pendingQuestion(), pendingRequests: requests.length,
-        gameStates: { ...gameStates }, parallelGames: concurrentGames, inFlight: inFlight.size, events: [...events] });
+        canAdvanceWhileWaiting: canAdvanceWhileWaiting(), gameStates: { ...gameStates }, parallelGames: concurrentGames,
+        inFlight: inFlight.size, events: [...events] });
       return {
         status,
         async pump({ waitMs = 250, maxRequests = 16, launchBudgetMs = 0, onProgress } = {}) {
@@ -468,12 +488,14 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
           try {
             // SDK liveness checks only run inside this explicit active tool call.
             await checkPendingPage();
+            const initialQuestion = pending;
+            const shouldYieldForLogin = () => pending && (pending !== initialQuestion || !canAdvanceWhileWaiting());
             const deadline = performance.now() + launchBudgetMs;
             let nextProgress = performance.now() + 10000;
             let handled = 0;
             const ready = new Promise(resolve => { questionReady = resolve; });
             while (true) {
-              if (pending || exitCode !== null || lifetime.signal.aborted) break;
+              if (shouldYieldForLogin() || exitCode !== null || lifetime.signal.aborted) break;
               if (launchBudgetMs && performance.now() >= deadline) break;
               if (handled >= maxRequests || (onProgress && performance.now() >= nextProgress)) {
                 if (!onProgress) break;
@@ -498,7 +520,7 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
                   break;
                 }
               }
-              if (pending || exitCode !== null || lifetime.signal.aborted ||
+              if (shouldYieldForLogin() || exitCode !== null || lifetime.signal.aborted ||
                   (launchBudgetMs && performance.now() >= deadline)) break;
               const next = requests[0]?.message;
               const throttled = concurrentGames && next?.method === "source.read";
@@ -513,10 +535,10 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
                 // Consume the remaining foreground budget when this read belongs
                 // to the next window. Returning early would make the runner spin.
                 const wakeAt = launchBudgetMs ? Math.min(nextSourceStart, deadline) : nextSourceStart;
-                while (!lifetime.signal.aborted && wakeAt > performance.now()) {
+                while (!lifetime.signal.aborted && !shouldYieldForLogin() && wakeAt > performance.now()) {
                   await new Promise(resolve => setTimeout(resolve, Math.max(1, Math.min(100, wakeAt - performance.now()))));
                 }
-                if (lifetime.signal.aborted || (launchBudgetMs && performance.now() >= deadline)) break;
+                if (lifetime.signal.aborted || shouldYieldForLogin() || (launchBudgetMs && performance.now() >= deadline)) break;
               }
               const { message, queued } = requests.shift();
               handled++;
@@ -535,18 +557,23 @@ export function createClientHost(browser, { readSource = null, sourceNames = nul
                   ...(message.params.game ? { game: message.params.game } : {}), phase: "exchange",
                   ...(pageGame && crossGameIntervalMs < 2000 ? { pageRead: true } : {}),
                   started: began, queue_wait_ms: queueWait, duration_ms: performance.now() - began }));
-              })().catch(() => stop("CLIENT_PROTOCOL_ERROR")).finally(() => { inFlight.delete(current); wakeQueue(); });
+              })().catch(() => stop("CLIENT_PROTOCOL_ERROR")).finally(() => {
+                inFlight.delete(current);
+                if (loginFlight === current) loginFlight = null;
+                wakeQueue();
+              });
               inFlight.add(current);
+              if (message.method === "login.confirm") loginFlight = current;
             }
-            // No browser promise survives a normal active tool call. Human login is
-            // the sole exception, suspended before further browser work until answered.
+            // Only the human confirmation can remain pending between foreground calls.
             if (inFlight.size && !pending) await Promise.race([Promise.all([...inFlight]), ready]);
+            if (pending) await Promise.all([...inFlight].filter(request => request !== loginFlight));
             // Yield to process-close I/O after cancellation; callers may keep pumping.
             if (lifetime.signal.aborted && exitCode === null) await completion;
             return status();
           } catch (error) {
             // An observation callback can fail while browser work is still active.
-            if (inFlight.size && !pending) {
+            if (inFlight.size) {
               stop("CLIENT_REQUEST_FAILED");
               await Promise.all([...inFlight]);
             }

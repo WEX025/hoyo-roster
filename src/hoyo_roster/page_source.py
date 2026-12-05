@@ -23,7 +23,7 @@ class PageSource:
         self.sequence = 0
 
     async def read(self, operation, params=None, *, recheck=False):
-        generation = self.session.browser_generation
+        generation = self.session.generation(self.game)
         self.sequence += 1
         sequence = self.sequence
         await self.session.gate.reserve(

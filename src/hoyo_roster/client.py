@@ -61,10 +61,11 @@ class StdioPort:
             request_id = reply.get("id") if isinstance(reply, dict) else None
             if type(request_id) is not int or request_id not in self.pending:
                 raise ClientProtocolError()
-            self.pending.pop(request_id).set_result(reply)
+            future, _ = self.pending.pop(request_id)
+            future.set_result(reply)
         except Exception:
             self.failed = True
-            for future in self.pending.values():
+            for future, _ in self.pending.values():
                 if not future.done():
                     future.set_exception(ClientProtocolError())
             self.pending.clear()
@@ -109,7 +110,7 @@ class StdioPort:
         if self.failed or message["id"] in self.pending or len(self.pending) >= len(PAGE_GAMES):
             raise ClientProtocolError()
         future = asyncio.get_running_loop().create_future()
-        self.pending[message["id"]] = future
+        self.pending[message["id"]] = (future, message["method"])
         self.writer.write(encoded.rstrip(b"\n") + b"\n")
         self.writer.flush()
         if self.loop is None:
@@ -121,9 +122,13 @@ class StdioPort:
             future.add_done_callback(lambda f: None if f.cancelled() else f.exception())
             raise
 
-    async def drain(self):
-        if self.pending:
-            await asyncio.gather(*tuple(self.pending.values()), return_exceptions=True)
+    async def drain(self, *, exclude_login=False):
+        pending = [
+            future for future, method in self.pending.values()
+            if not exclude_login or method != "login.confirm"
+        ]
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
 
 @dataclass(repr=False)

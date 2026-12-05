@@ -8,7 +8,6 @@ class OperationError(Exception):
 
 class AuthenticationRecoveryFailed(OperationError):
     code = "AUTH_RECOVERY_FAILED"
-    stop_account = True
 
 
 class ConfigurationError(OperationError):
